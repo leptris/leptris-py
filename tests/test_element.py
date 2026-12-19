@@ -345,10 +345,18 @@ class TestSubtreeCursorCache:
         assert dict(list(root.iter())[1].attrib) == {"k": "2"}
 
     def test_traversal_does_not_leak_type_references(self):
-        # PyType_GenericAlloc increments the heap type's refcount; the
-        # deallocators must decrement it again (element and cursor).
+        # PyType_GenericAlloc takes one reference on the heap type via
+        # _PyObject_Init; element_dealloc / cursor_dealloc must give
+        # it back. Free-threaded builds count type references in a
+        # per-thread deferred table, so sys.getrefcount is not exact
+        # there and the assertion is skipped.
         import sys
+        import sysconfig
         from leptris._leptrisaccel import Element, SubtreeIterator
+
+        abi = sysconfig.get_config_var("EXT_SUFFIX") or ""
+        if "t" in abi or sysconfig.get_config_var("Py_GIL_DISABLED") in (1, "1"):
+            pytest.skip("free-threaded build: type refcounts are deferred")
 
         root = fromstring("<r><a><b/></a></r>")
         for _ in range(50):
