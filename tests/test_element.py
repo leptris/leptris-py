@@ -350,12 +350,15 @@ class TestSubtreeCursorCache:
         # it back. Free-threaded builds count type references in a
         # per-thread deferred table, so sys.getrefcount is not exact
         # there and the assertion is skipped.
+        import re
         import sys
         import sysconfig
         from leptris._leptrisaccel import Element, SubtreeIterator
 
-        abi = sysconfig.get_config_var("EXT_SUFFIX") or ""
-        if "t" in abi or sysconfig.get_config_var("Py_GIL_DISABLED") in (1, "1"):
+        if (sysconfig.get_config_var("Py_GIL_DISABLED") in (1, "1", True)
+                or "t" in (getattr(sys, "abiflags", "") or "")
+                or re.search(r"3\d+t",
+                             sysconfig.get_config_var("EXT_SUFFIX") or "")):
             pytest.skip("free-threaded build: type refcounts are deferred")
 
         root = fromstring("<r><a><b/></a></r>")
