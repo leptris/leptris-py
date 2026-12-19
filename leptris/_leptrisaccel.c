@@ -36,6 +36,11 @@ typedef struct AccelElement AccelElement;
 typedef struct {
     AccelElement *first;
     AccelElement *last;
+    /* one-entry memo for the unfiltered include-self walk: the cache
+       dict owns the IterSeq; the memo only borrows it */
+    void *memo_root;
+    int memo_include_self;
+    void *memo_seq;
 } Registry;
 
 typedef struct AccelElement {
@@ -1633,6 +1638,7 @@ accel_invalidate(PyObject *module, PyObject *capsule)
     }
     reg->first = NULL;
     reg->last = NULL;
+    reg->memo_seq = NULL;
     Py_RETURN_NONE;
 }
 
@@ -1643,6 +1649,9 @@ accel_invalidate(PyObject *module, PyObject *capsule)
 static PyObject *
 accel_clear_iter_cache(PyObject *module, PyObject *document)
 {
+    Registry *reg = registry_of(document);
+    if (reg != NULL)
+        reg->memo_seq = NULL;
     PyObject *cache = PyObject_GetAttr(document, iter_cache_attr_name);
     if (cache == NULL) {
         PyErr_Clear();
@@ -1970,20 +1979,17 @@ document_iter_cache(PyObject *document)
     return cache;
 }
 
-/* subtree_iter(element, include_self, ns | None, local | None) */
+/* Core of subtree_iter: resolve (or build) the cached IterSeq for the
+ * key and hand back a cursor. `ns`/`local` are the caller's str or
+ * Py_None. */
 static PyObject *
-accel_subtree_iter(PyObject *module, PyObject *args)
+subtree_iter_common(AccelElement *el, int include_self, PyObject *ns,
+                    PyObject *local)
 {
-    PyObject *start, *ns, *local;
-    int include_self;
-    if (!PyArg_ParseTuple(args, "O!pOO",
-                          ElementType, &start, &include_self, &ns, &local))
-        return NULL;
     if (!bound) {
         PyErr_SetString(LeptrisErrorType, "accelerator is not bound");
         return NULL;
     }
-    AccelElement *el = (AccelElement *)start;
     if (check_poisoned(el) < 0)
         return NULL;
 
@@ -2010,58 +2016,77 @@ accel_subtree_iter(PyObject *module, PyObject *args)
     if (reg == NULL)
         reg = registry_of(el->document);
 
-    PyObject *cache = document_iter_cache(el->document);
-    if (cache == NULL) {
-        Py_XDECREF(local_bytes);
-        Py_XDECREF(ns_bytes);
-        return NULL;
-    }
-    PyObject *root_key = PyLong_FromVoidPtr(el->raw);
-    if (root_key == NULL) {
-        Py_DECREF(cache);
-        Py_XDECREF(local_bytes);
-        Py_XDECREF(ns_bytes);
-        return NULL;
-    }
-    PyObject *key = PyTuple_Pack(
-        4, root_key, include_self ? Py_True : Py_False, ns, local);
-    Py_DECREF(root_key);
-    if (key == NULL) {
-        Py_DECREF(cache);
-        Py_XDECREF(local_bytes);
-        Py_XDECREF(ns_bytes);
-        return NULL;
-    }
-
+    int unfiltered = (!want_ns && local == Py_None);
     IterSeq *seq = NULL;
     int overflow = 0;
-    PyObject *found = PyDict_GetItemWithError(cache, key);
-    if (found != NULL) {
-        seq = (IterSeq *)found;
+    int need_lookup = 1;
+    if (unfiltered && reg != NULL && reg->memo_seq != NULL &&
+        reg->memo_root == el->raw &&
+        reg->memo_include_self == include_self) {
+        seq = (IterSeq *)reg->memo_seq;
         Py_INCREF(seq);
-    } else if (PyErr_Occurred()) {
-        Py_DECREF(key);
-        Py_DECREF(cache);
-        Py_XDECREF(local_bytes);
-        Py_XDECREF(ns_bytes);
-        return NULL;
-    } else {
-        seq = iterseq_build(el, reg, include_self, want_ns, ns_c, local_c,
-                            &overflow);
-        if (seq == NULL && !overflow) {
-            Py_DECREF(key);
+        need_lookup = 0;
+    }
+    if (need_lookup) {
+        PyObject *cache = document_iter_cache(el->document);
+        if (cache == NULL) {
+            Py_XDECREF(local_bytes);
+            Py_XDECREF(ns_bytes);
+            return NULL;
+        }
+        PyObject *root_key = PyLong_FromVoidPtr(el->raw);
+        if (root_key == NULL) {
             Py_DECREF(cache);
             Py_XDECREF(local_bytes);
             Py_XDECREF(ns_bytes);
             return NULL;
         }
-        if (seq != NULL && PyDict_Size(cache) < ITER_CACHE_MAX_ENTRIES) {
-            if (PyDict_SetItem(cache, key, (PyObject *)seq) < 0)
-                PyErr_Clear();
+        PyObject *key = PyTuple_Pack(
+            4, root_key, include_self ? Py_True : Py_False, ns, local);
+        Py_DECREF(root_key);
+        if (key == NULL) {
+            Py_DECREF(cache);
+            Py_XDECREF(local_bytes);
+            Py_XDECREF(ns_bytes);
+            return NULL;
+        }
+        int in_cache = 0;
+        PyObject *found = PyDict_GetItemWithError(cache, key);
+        if (found != NULL) {
+            seq = (IterSeq *)found;
+            Py_INCREF(seq);
+            in_cache = 1;
+        } else if (PyErr_Occurred()) {
+            Py_DECREF(key);
+            Py_DECREF(cache);
+            Py_XDECREF(local_bytes);
+            Py_XDECREF(ns_bytes);
+            return NULL;
+        } else {
+            seq = iterseq_build(el, reg, include_self, want_ns, ns_c,
+                                local_c, &overflow);
+            if (seq == NULL && !overflow) {
+                Py_DECREF(key);
+                Py_DECREF(cache);
+                Py_XDECREF(local_bytes);
+                Py_XDECREF(ns_bytes);
+                return NULL;
+            }
+            if (seq != NULL && PyDict_Size(cache) < ITER_CACHE_MAX_ENTRIES) {
+                if (PyDict_SetItem(cache, key, (PyObject *)seq) < 0)
+                    PyErr_Clear();
+                else
+                    in_cache = 1;
+            }
+        }
+        Py_DECREF(key);
+        Py_DECREF(cache);
+        if (in_cache && unfiltered && reg != NULL) {
+            reg->memo_root = el->raw;
+            reg->memo_include_self = include_self;
+            reg->memo_seq = seq;
         }
     }
-    Py_DECREF(key);
-    Py_DECREF(cache);
 
     AccelCursor *c = (AccelCursor *)PyType_GenericAlloc(CursorType, 0);
     if (c == NULL) {
@@ -2070,7 +2095,7 @@ accel_subtree_iter(PyObject *module, PyObject *args)
         Py_XDECREF(ns_bytes);
         return NULL;
     }
-    Py_INCREF(start);
+    Py_INCREF((PyObject *)el);
     c->start = el;
     Py_INCREF(el->document);
     c->document = el->document;
@@ -2096,6 +2121,32 @@ accel_subtree_iter(PyObject *module, PyObject *args)
     Py_XDECREF(local_bytes);
     Py_XDECREF(ns_bytes);
     return (PyObject *)c;
+}
+
+/* subtree_iter(element, include_self, ns | None, local | None) */
+static PyObject *
+accel_subtree_iter(PyObject *module, PyObject *args)
+{
+    PyObject *start, *ns, *local;
+    int include_self;
+    if (!PyArg_ParseTuple(args, "O!pOO",
+                          ElementType, &start, &include_self, &ns, &local))
+        return NULL;
+    return subtree_iter_common((AccelElement *)start, include_self, ns,
+                               local);
+}
+
+/* subtree_iter_all(element) == subtree_iter(element, True, None, None):
+ * the common `for e in root.iter():` call without arg parsing and
+ * tuple-key construction (one-entry memo in the registry). */
+static PyObject *
+accel_subtree_iter_all(PyObject *module, PyObject *element)
+{
+    if (!PyObject_TypeCheck(element, ElementType)) {
+        PyErr_SetString(PyExc_TypeError, "expected an Element");
+        return NULL;
+    }
+    return subtree_iter_common((AccelElement *)element, 1, Py_None, Py_None);
 }
 
 /* children(element) -> presized list of element children */
@@ -2309,6 +2360,9 @@ make_registry_capsule(void)
     }
     reg->first = NULL;
     reg->last = NULL;
+    reg->memo_root = NULL;
+    reg->memo_include_self = 0;
+    reg->memo_seq = NULL;
     PyObject *capsule =
         PyCapsule_New(reg, "leptris.registry", registry_capsule_free);
     if (capsule == NULL) {
@@ -3749,6 +3803,8 @@ static PyMethodDef accel_methods[] = {
      "find_path(address, steps, document) -> Element | None"},
     {"subtree_iter", accel_subtree_iter, METH_VARARGS,
      "subtree_iter(element, include_self, ns, local) -> SubtreeIterator"},
+    {"subtree_iter_all", (PyCFunction)accel_subtree_iter_all, METH_O,
+     "subtree_iter_all(element) -> SubtreeIterator (include self, no filter)"},
     {"children", (PyCFunction)accel_children, METH_O,
      "children(element) -> list[Element]"},
     {"serialize_doc", accel_serialize_doc, METH_VARARGS,
