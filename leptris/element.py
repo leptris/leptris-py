@@ -208,15 +208,17 @@ class _ElementMethods:
         # The C cursor walks first_child/next_sibling/parent directly —
         # no expression is built and no engine evaluation happens, so
         # the descendant-or-self root omission (leptris/leptris#557)
-        # cannot bite here.
-        self._check_alive()
+        # cannot bite here. The accelerator's poison check raises the
+        # same LeptrisError for a closed document; the pure-Python
+        # filter fallback below keeps the explicit alive check.
         if tag is None or tag == "*":
-            return _accel.subtree_iter(self, True, None, None)
+            return _accel.subtree_iter_all(self)
         if tag.startswith("{") and "}" in tag:
             uri, local = tag[1:].split("}", 1)
             return _accel.subtree_iter(self, True, uri, local)
         if _QNAME.match(tag):
             return _accel.subtree_iter(self, True, None, tag)
+        self._check_alive()
         return self._iter_filter(tag)
 
     def _iter_filter(self, tag) -> Iterator["Element"]:
