@@ -65,7 +65,8 @@ def serialize_options(
 
 
 class Document:
-    __slots__ = ("_ptr", "_freed", "_accel_registry", "_raw_addr", "_buffer")
+    __slots__ = ("_ptr", "_freed", "_accel_registry", "_raw_addr", "_buffer",
+                 "_accel_iter_cache")
 
     @classmethod
     def create(cls) -> "Document":
@@ -170,6 +171,9 @@ class Document:
         )
         if rc != 0:
             raise LeptrisError(f"set_root failed (status {rc})")
+        from .element import _accel
+
+        _accel.clear_iter_cache(self)
         return _make(installed[0], self)
 
     @classmethod
@@ -521,6 +525,9 @@ class Document:
         rc = _ffi.lib.leptris_xinclude_process(self._cd(), base)
         if rc != 0:
             raise LeptrisError("XInclude processing failed")
+        from .element import _accel
+
+        _accel.clear_iter_cache(self)
         return self
 
     @property
@@ -574,6 +581,9 @@ class Document:
             raise LeptrisError("operation on a closed document")
         rc = _ffi.lib.leptris_document_remove_doctype(self._cd())
         if rc == 0:
+            from .element import _accel
+
+            _accel.clear_iter_cache(self)
             return True
         if rc == -6:  # LEPTRIS_ERROR_NOT_FOUND
             return False
@@ -587,6 +597,7 @@ class Document:
             if registry is not None:
                 _accel.invalidate(registry)
             _accel.close_document(self._raw_addr)
+            self._accel_iter_cache = None
             self._freed = True
             self._ptr = _ffi.ffi.NULL
             self._buffer = None

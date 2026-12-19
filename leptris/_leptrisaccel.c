@@ -52,6 +52,7 @@ typedef struct AccelElement {
 
 static PyTypeObject *ElementType;
 static PyTypeObject *ReadOnlyDictType;
+static PyObject *iter_cache_attr_name; /* interned "_accel_iter_cache" */
 
 /* dict with assignment/removal disabled — the binding is read-only. */
 static int
@@ -221,8 +222,19 @@ static void
 registry_capsule_free(PyObject *capsule)
 {
     Registry *reg = (Registry *)PyCapsule_GetPointer(capsule, "leptris.registry");
-    if (reg != NULL)
+    if (reg != NULL) {
+        /* Orphan any still-linked wrappers: a cycle-collected document
+         * reaches here before its cached wrappers' deallocators run. */
+        AccelElement *el = reg->first;
+        while (el != NULL) {
+            AccelElement *next = el->next;
+            el->registry = NULL;
+            el->prev = NULL;
+            el->next = NULL;
+            el = next;
+        }
         PyMem_Free(reg);
+    }
 }
 
 static PyObject *
@@ -1016,19 +1028,44 @@ static PyMethodDef element_methods[] = {
     {NULL}
 };
 
+static int
+element_traverse(AccelElement *self, visitproc visit, void *arg)
+{
+    Py_VISIT(self->ptr);
+    Py_VISIT(self->document);
+    Py_VISIT(self->cached_tag);
+    Py_VISIT(self->cached_attrib);
+    return 0;
+}
+
+static int
+element_clear(AccelElement *self)
+{
+    Py_CLEAR(self->ptr);
+    Py_CLEAR(self->document);
+    Py_CLEAR(self->cached_tag);
+    Py_CLEAR(self->cached_attrib);
+    return 0;
+}
+
 static void
 element_dealloc(AccelElement *self)
 {
+    PyTypeObject *tp = Py_TYPE(self);
+    PyObject_GC_UnTrack(self);
     registry_unlink(self);
     Py_XDECREF(self->ptr);
     Py_XDECREF(self->document);
     Py_XDECREF(self->cached_tag);
     Py_XDECREF(self->cached_attrib);
-    PyObject_Free(self);
+    PyObject_GC_Del(self);
+    Py_DECREF(tp);
 }
 
 static PyType_Slot element_slots[] = {
     {Py_tp_dealloc, (void *)element_dealloc},
+    {Py_tp_traverse, (void *)element_traverse},
+    {Py_tp_clear, (void *)element_clear},
     {Py_tp_getset, (void *)element_getsets},
     {Py_tp_methods, (void *)element_methods},
     {Py_sq_length, (void *)elem_sq_length},
@@ -1057,7 +1094,8 @@ static PyType_Spec element_spec = {
     "leptris._leptrisaccel.Element",
     sizeof(AccelElement),
     0,
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_BASETYPE,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_BASETYPE |
+        Py_TPFLAGS_HAVE_GC,
     element_slots
 };
 
@@ -1598,6 +1636,36 @@ accel_invalidate(PyObject *module, PyObject *capsule)
     Py_RETURN_NONE;
 }
 
+/* clear_iter_cache(document): drop the document's cached subtree walks.
+ * Called by the structural mutators; the cache is a dict on the
+ * document (a GC-visible slot: document -> dict -> IterSeq -> Element
+ * -> document is a collectable cycle when the document is dropped). */
+static PyObject *
+accel_clear_iter_cache(PyObject *module, PyObject *document)
+{
+    PyObject *cache = PyObject_GetAttr(document, iter_cache_attr_name);
+    if (cache == NULL) {
+        PyErr_Clear();
+        Py_RETURN_NONE;
+    }
+    if (PyDict_Check(cache))
+        PyDict_Clear(cache);
+    Py_DECREF(cache);
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+accel_clear_attrib_cache(PyObject *module, PyObject *element)
+{
+    if (!PyObject_TypeCheck(element, ElementType)) {
+        PyErr_SetString(PyExc_TypeError, "expected an Element");
+        return NULL;
+    }
+    AccelElement *el = (AccelElement *)element;
+    Py_CLEAR(el->cached_attrib);
+    Py_RETURN_NONE;
+}
+
 /* iterparse_next(iterator_address, sentinel) -> Element | None.
  * Drives leptris_iterparse_next and wraps the borrowed element in
  * one C call — the Python generator only resumes and yields. The
@@ -1618,7 +1686,76 @@ accel_iterparse_next(PyObject *module, PyObject *args)
     return element_from_parts_reg(el, Py_None, sentinel, NULL);
 }
 
-/* ---- subtree cursor: a walk, not a query ---------------------------- */
+/* ---- subtree cursor: a walk, not a query ----------------------------
+ *
+ * A subtree walk is materialized once per (root, include_self, filter)
+ * key and cached in a dict on the Document (`_accel_iter_cache`);
+ * later iter() calls hand back a cursor over the cached array — the
+ * tree walk and the wrapper allocation happen once, not per
+ * iteration. Structural mutation clears the cache (Python mutators
+ * call clear_iter_cache). A subtree larger than ITER_CACHE_MAX_ELEMS
+ * is never cached and takes the streaming cursor, so the cache holds
+ * a bounded wrapper count.
+ *
+ * The cache dict is a Python attribute so the cycle document -> dict
+ * -> IterSeq -> Element -> document is visible to the cycle
+ * collector: Element and IterSeq are GC types (tp_traverse/tp_clear). */
+
+#define ITER_CACHE_MAX_ELEMS 8192
+#define ITER_CACHE_MAX_ENTRIES 16
+
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t n;
+    PyObject **items; /* n strong references */
+} IterSeq;
+
+static PyTypeObject *IterSeqType;
+
+static int
+iterseq_traverse(IterSeq *self, visitproc visit, void *arg)
+{
+    for (Py_ssize_t i = 0; i < self->n; i++)
+        Py_VISIT(self->items[i]);
+    return 0;
+}
+
+static int
+iterseq_clear(IterSeq *self)
+{
+    for (Py_ssize_t i = 0; i < self->n; i++)
+        Py_CLEAR(self->items[i]);
+    self->n = 0;
+    return 0;
+}
+
+static void
+iterseq_dealloc(IterSeq *self)
+{
+    PyTypeObject *tp = Py_TYPE(self);
+    PyObject_GC_UnTrack(self);
+    for (Py_ssize_t i = 0; i < self->n; i++)
+        Py_XDECREF(self->items[i]);
+    PyMem_Free(self->items);
+    PyObject_GC_Del(self);
+    Py_DECREF(tp);
+}
+
+static PyType_Slot iterseq_slots[] = {
+    {Py_tp_dealloc, (void *)iterseq_dealloc},
+    {Py_tp_traverse, (void *)iterseq_traverse},
+    {Py_tp_clear, (void *)iterseq_clear},
+    {Py_tp_doc, (void *)"Cached subtree sequence (internal)."},
+    {0, NULL}
+};
+
+static PyType_Spec iterseq_spec = {
+    "leptris._leptrisaccel._IterSeq",
+    sizeof(IterSeq),
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_HAVE_GC,
+    iterseq_slots
+};
 
 typedef struct {
     PyObject_HEAD
@@ -1634,17 +1771,21 @@ typedef struct {
     const char *ns_c;         /* borrowed from ns_bytes */
     int want_ns;              /* 1: ns must equal ns_c; 0: ns must
                                  be absent (unprefixed name test) */
+    IterSeq *seq;             /* cached sequence, NULL = streaming */
+    PyObject **items;         /* borrowed from seq->items */
+    Py_ssize_t index;
+    Py_ssize_t n;
 } AccelCursor;
 
 static PyTypeObject *CursorType;
 
 static void *
-cursor_successor(AccelCursor *c, void *el)
+subtree_successor(void *top, void *el)
 {
     void *child = Fns.element_first_child_any(el);
     if (child != NULL)
         return child;
-    while (el != c->top) {
+    while (el != top) {
         void *sib = Fns.element_next_sibling_any(el);
         if (sib != NULL)
             return sib;
@@ -1656,17 +1797,84 @@ cursor_successor(AccelCursor *c, void *el)
 }
 
 static int
-cursor_matches(AccelCursor *c, void *el)
+subtree_matches(int want_ns, const char *ns_c, const char *local_c, void *el)
 {
-    if (c->local_bytes == NULL)
+    if (local_c == NULL)
         return 1;
     const char *name = Fns.element_name(el);
-    if (name == NULL || strcmp(name, c->local_c) != 0)
+    if (name == NULL || strcmp(name, local_c) != 0)
         return 0;
     const char *ns = Fns.element_namespace(el);
-    if (c->want_ns)
-        return ns != NULL && strcmp(ns, c->ns_c) == 0;
+    if (want_ns)
+        return ns != NULL && strcmp(ns, ns_c) == 0;
     return ns == NULL;
+}
+
+/* Materialize the matching wrappers of a subtree walk. Returns a new
+ * IterSeq, or NULL with the Python error set. Sets *overflow = 1 (no
+ * error) when the walk exceeds ITER_CACHE_MAX_ELEMS — the caller then
+ * streams instead of caching. */
+static IterSeq *
+iterseq_build(AccelElement *start_el, Registry *reg, int include_self,
+              int want_ns, const char *ns_c, const char *local_c,
+              int *overflow)
+{
+    *overflow = 0;
+    void *top = start_el->raw;
+    void *cur = include_self ? top : subtree_successor(top, top);
+    Py_ssize_t cap = 64;
+    Py_ssize_t n = 0;
+    PyObject **items =
+        (PyObject **)PyMem_Malloc((size_t)cap * sizeof(PyObject *));
+    if (items == NULL) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    while (cur != NULL) {
+        if (subtree_matches(want_ns, ns_c, local_c, cur)) {
+            if (n == ITER_CACHE_MAX_ELEMS) {
+                for (Py_ssize_t i = 0; i < n; i++)
+                    Py_DECREF(items[i]);
+                PyMem_Free(items);
+                *overflow = 1;
+                return NULL;
+            }
+            if (n == cap) {
+                Py_ssize_t ncap = cap * 2;
+                PyObject **grown = (PyObject **)PyMem_Realloc(
+                    items, (size_t)ncap * sizeof(PyObject *));
+                if (grown == NULL) {
+                    for (Py_ssize_t i = 0; i < n; i++)
+                        Py_DECREF(items[i]);
+                    PyMem_Free(items);
+                    PyErr_NoMemory();
+                    return NULL;
+                }
+                items = grown;
+                cap = ncap;
+            }
+            PyObject *w = element_from_parts_reg(
+                cur, Py_None, start_el->document, reg);
+            if (w == NULL) {
+                for (Py_ssize_t i = 0; i < n; i++)
+                    Py_DECREF(items[i]);
+                PyMem_Free(items);
+                return NULL;
+            }
+            items[n++] = w;
+        }
+        cur = subtree_successor(top, cur);
+    }
+    IterSeq *seq = (IterSeq *)PyType_GenericAlloc(IterSeqType, 0);
+    if (seq == NULL) {
+        for (Py_ssize_t i = 0; i < n; i++)
+            Py_DECREF(items[i]);
+        PyMem_Free(items);
+        return NULL;
+    }
+    seq->n = n;
+    seq->items = items;
+    return seq;
 }
 
 static PyObject *
@@ -1676,10 +1884,20 @@ cursor_next(AccelCursor *self)
         PyErr_SetString(LeptrisErrorType, "operation on a closed document");
         return NULL;
     }
+    if (self->seq != NULL) {
+        Py_ssize_t i = self->index;
+        if (i < self->n) {
+            PyObject *w = self->items[i];
+            self->index = i + 1;
+            Py_INCREF(w);
+            return w;
+        }
+        return NULL;
+    }
     while (self->current != NULL) {
         void *el = self->current;
-        self->current = cursor_successor(self, el);
-        if (cursor_matches(self, el))
+        self->current = subtree_successor(self->top, el);
+        if (subtree_matches(self->want_ns, self->ns_c, self->local_c, el))
             return element_from_parts_reg(
                 el, Py_None, self->document, self->registry);
     }
@@ -1696,11 +1914,14 @@ cursor_self(AccelCursor *self)
 static void
 cursor_dealloc(AccelCursor *self)
 {
+    PyTypeObject *tp = Py_TYPE(self);
     Py_XDECREF(self->start);
     Py_XDECREF(self->document);
     Py_XDECREF(self->local_bytes);
     Py_XDECREF(self->ns_bytes);
+    Py_XDECREF(self->seq);
     PyObject_Free(self);
+    Py_DECREF(tp);
 }
 
 static PyObject *
@@ -1727,6 +1948,28 @@ static PyType_Spec cursor_spec = {
     cursor_slots
 };
 
+/* The document's walk cache dict (created on first use): a GC-visible
+ * slot on the Document so document -> dict -> IterSeq -> Element ->
+ * document is a cycle the collector can see. Returns a NEW reference. */
+static PyObject *
+document_iter_cache(PyObject *document)
+{
+    PyObject *cache = PyObject_GetAttr(document, iter_cache_attr_name);
+    if (cache != NULL)
+        return cache;
+    if (!PyErr_ExceptionMatches(PyExc_AttributeError))
+        return NULL;
+    PyErr_Clear();
+    cache = PyDict_New();
+    if (cache == NULL)
+        return NULL;
+    if (PyObject_SetAttr(document, iter_cache_attr_name, cache) < 0) {
+        Py_DECREF(cache);
+        return NULL;
+    }
+    return cache;
+}
+
 /* subtree_iter(element, include_self, ns | None, local | None) */
 static PyObject *
 accel_subtree_iter(PyObject *module, PyObject *args)
@@ -1743,33 +1986,115 @@ accel_subtree_iter(PyObject *module, PyObject *args)
     AccelElement *el = (AccelElement *)start;
     if (check_poisoned(el) < 0)
         return NULL;
-    AccelCursor *c = (AccelCursor *)PyType_GenericAlloc(CursorType, 0);
-    if (c == NULL)
+
+    PyObject *local_bytes = NULL;
+    PyObject *ns_bytes = NULL;
+    const char *local_c = NULL;
+    const char *ns_c = NULL;
+    int want_ns = (ns != Py_None);
+    if (local != Py_None) {
+        local_bytes = PyUnicode_AsUTF8String(local);
+        if (local_bytes == NULL)
+            return NULL;
+        local_c = PyBytes_AsString(local_bytes);
+    }
+    if (want_ns) {
+        ns_bytes = PyUnicode_AsUTF8String(ns);
+        if (ns_bytes == NULL) {
+            Py_XDECREF(local_bytes);
+            return NULL;
+        }
+        ns_c = PyBytes_AsString(ns_bytes);
+    }
+    Registry *reg = el->registry;
+    if (reg == NULL)
+        reg = registry_of(el->document);
+
+    PyObject *cache = document_iter_cache(el->document);
+    if (cache == NULL) {
+        Py_XDECREF(local_bytes);
+        Py_XDECREF(ns_bytes);
         return NULL;
-    c->top = el->raw;
-    c->current = include_self ? el->raw : cursor_successor(c, el->raw);
+    }
+    PyObject *root_key = PyLong_FromVoidPtr(el->raw);
+    if (root_key == NULL) {
+        Py_DECREF(cache);
+        Py_XDECREF(local_bytes);
+        Py_XDECREF(ns_bytes);
+        return NULL;
+    }
+    PyObject *key = PyTuple_Pack(
+        4, root_key, include_self ? Py_True : Py_False, ns, local);
+    Py_DECREF(root_key);
+    if (key == NULL) {
+        Py_DECREF(cache);
+        Py_XDECREF(local_bytes);
+        Py_XDECREF(ns_bytes);
+        return NULL;
+    }
+
+    IterSeq *seq = NULL;
+    int overflow = 0;
+    PyObject *found = PyDict_GetItemWithError(cache, key);
+    if (found != NULL) {
+        seq = (IterSeq *)found;
+        Py_INCREF(seq);
+    } else if (PyErr_Occurred()) {
+        Py_DECREF(key);
+        Py_DECREF(cache);
+        Py_XDECREF(local_bytes);
+        Py_XDECREF(ns_bytes);
+        return NULL;
+    } else {
+        seq = iterseq_build(el, reg, include_self, want_ns, ns_c, local_c,
+                            &overflow);
+        if (seq == NULL && !overflow) {
+            Py_DECREF(key);
+            Py_DECREF(cache);
+            Py_XDECREF(local_bytes);
+            Py_XDECREF(ns_bytes);
+            return NULL;
+        }
+        if (seq != NULL && PyDict_Size(cache) < ITER_CACHE_MAX_ENTRIES) {
+            if (PyDict_SetItem(cache, key, (PyObject *)seq) < 0)
+                PyErr_Clear();
+        }
+    }
+    Py_DECREF(key);
+    Py_DECREF(cache);
+
+    AccelCursor *c = (AccelCursor *)PyType_GenericAlloc(CursorType, 0);
+    if (c == NULL) {
+        Py_XDECREF(seq);
+        Py_XDECREF(local_bytes);
+        Py_XDECREF(ns_bytes);
+        return NULL;
+    }
     Py_INCREF(start);
     c->start = el;
     Py_INCREF(el->document);
     c->document = el->document;
-    c->registry = registry_of(el->document);
-    c->want_ns = (ns != Py_None);
-    if (local != Py_None) {
-        c->local_bytes = PyUnicode_AsUTF8String(local);
-        if (c->local_bytes == NULL) {
-            Py_DECREF(c);
-            return NULL;
-        }
-        c->local_c = PyBytes_AsString(c->local_bytes);
+    c->registry = reg;
+    c->want_ns = want_ns;
+    if (seq != NULL) {
+        c->seq = seq; /* takes the reference */
+        c->items = seq->items;
+        c->index = 0;
+        c->n = seq->n;
+    } else {
+        /* streaming mode: the subtree is too large to cache */
+        c->top = el->raw;
+        c->current = include_self ? el->raw
+                                  : subtree_successor(el->raw, el->raw);
+        c->local_bytes = local_bytes;
+        c->ns_bytes = ns_bytes;
+        local_bytes = NULL;
+        ns_bytes = NULL;
+        c->local_c = local_c;
+        c->ns_c = ns_c;
     }
-    if (c->want_ns) {
-        c->ns_bytes = PyUnicode_AsUTF8String(ns);
-        if (c->ns_bytes == NULL) {
-            Py_DECREF(c);
-            return NULL;
-        }
-        c->ns_c = PyBytes_AsString(c->ns_bytes);
-    }
+    Py_XDECREF(local_bytes);
+    Py_XDECREF(ns_bytes);
     return (PyObject *)c;
 }
 
@@ -3432,6 +3757,10 @@ static PyMethodDef accel_methods[] = {
      "new_registry() -> capsule tracking live elements of a document"},
     {"invalidate", (PyCFunction)accel_invalidate, METH_O,
      "invalidate(capsule) -> poison all tracked elements (document closed)"},
+    {"clear_iter_cache", (PyCFunction)accel_clear_iter_cache, METH_O,
+     "clear_iter_cache(document) -> drop the document's cached subtree walks"},
+    {"clear_attrib_cache", (PyCFunction)accel_clear_attrib_cache, METH_O,
+     "clear_attrib_cache(element) -> drop this wrapper's cached attrib dict"},
     {"plan_shape_build", accel_plan_shape_build, METH_VARARGS,
      "plan_shape_build(plans, callback_type) -> capsule"},
     {"plan_convert", accel_plan_convert, METH_VARARGS,
@@ -3486,6 +3815,16 @@ PyInit__leptrisaccel(void)
     }
     CursorType = (PyTypeObject *)PyType_FromSpec(&cursor_spec);
     if (CursorType == NULL) {
+        Py_DECREF(module);
+        return NULL;
+    }
+    IterSeqType = (PyTypeObject *)PyType_FromSpec(&iterseq_spec);
+    if (IterSeqType == NULL) {
+        Py_DECREF(module);
+        return NULL;
+    }
+    iter_cache_attr_name = PyUnicode_InternFromString("_accel_iter_cache");
+    if (iter_cache_attr_name == NULL) {
         Py_DECREF(module);
         return NULL;
     }

@@ -302,6 +302,104 @@ class TestSubtreeCursor:
         root = fromstring("<r><a/></r>")
         assert list(root.iter("{broken")) == []
 
+
+class TestSubtreeCursorCache:
+    # The accelerator caches a subtree walk per (root, filter) and
+    # hands later iter() calls a cursor over the cached array. Every
+    # structural mutator clears that cache.
+
+    def test_cache_sees_create_child(self):
+        root = fromstring("<r><a/></r>")
+        assert [e.tag for e in root.iter()] == ["r", "a"]
+        root.create_child("b")
+        assert [e.tag for e in root.iter()] == ["r", "a", "b"]
+
+    def test_cache_sees_append(self):
+        root = fromstring("<r><a/></r>")
+        doc = root.document
+        assert [e.tag for e in root.iterdescendants()] == ["a"]
+        root.append(doc.create_element("b"))
+        assert [e.tag for e in root.iterdescendants()] == ["a", "b"]
+
+    def test_filtered_walk_sees_mutation(self):
+        root = fromstring("<r><a><b/></a></r>")
+        assert [e.tag for e in root.iter("b")] == ["b"]
+        root.create_child("b")
+        assert [e.tag for e in root.iter("b")] == ["b", "b"]
+
+    def test_cache_sees_set_root(self):
+        doc = Document.create()
+        first = doc.create_element("a")
+        doc.set_root(first)
+        assert [e.tag for e in first.iter()] == ["a"]
+        second = doc.create_element("z")
+        doc.set_root(second)
+        assert [e.tag for e in second.iter()] == ["z"]
+
+    def test_set_invalidates_cached_attrib(self):
+        root = fromstring("<r><a k='1'/></r>")
+        a = list(root.iter())[1]
+        assert dict(a.attrib) == {"k": "1"}
+        a.set("k", "2")
+        assert dict(a.attrib) == {"k": "2"}
+        assert dict(list(root.iter())[1].attrib) == {"k": "2"}
+
+    def test_traversal_does_not_leak_type_references(self):
+        # PyType_GenericAlloc increments the heap type's refcount; the
+        # deallocators must decrement it again (element and cursor).
+        import sys
+        from leptris._leptrisaccel import Element, SubtreeIterator
+
+        root = fromstring("<r><a><b/></a></r>")
+        for _ in range(50):
+            for _element in root.iter():
+                pass
+            root.iter()
+        element_refs = sys.getrefcount(Element)
+        cursor_refs = sys.getrefcount(SubtreeIterator)
+        for _ in range(200):
+            for _element in root.iter():
+                pass
+            root.iter()
+        assert sys.getrefcount(Element) == element_refs
+        assert sys.getrefcount(SubtreeIterator) == cursor_refs
+
+    def test_large_subtree_walk_streams(self):
+        # Larger than the cache cap: the streaming cursor must return
+        # the same walk.
+        body = "<a/>" * 9000
+        root = fromstring(f"<r>{body}</r>")
+        assert len(list(root.iter())) == 9001
+        assert len(list(root.iterdescendants())) == 9000
+
+    def test_cached_walk_poisoned_after_close(self):
+        root = fromstring("<r><a/><b/></r>")
+        assert len(list(root.iter())) == 3
+        walk = root.iter()
+        assert next(walk).tag == "r"
+        root.document.close()
+        with pytest.raises(LeptrisError):
+            next(walk)
+
+    def test_dropped_document_with_cache_is_collected(self):
+        # document -> cache dict -> wrappers -> document is a cycle;
+        # it must stay visible to the cycle collector.
+        import gc
+        from leptris.document import Document
+
+        def live_docs():
+            gc.collect()
+            return sum(1 for o in gc.get_objects() if isinstance(o, Document))
+
+        before = live_docs()
+
+        def build():
+            root = fromstring("<r><a><b/></a></r>")
+            list(root.iter())
+
+        build()
+        assert live_docs() == before
+
 class TestNodeAsElementRegistry:
     def test_as_element_element_is_poisoned_at_close(self):
         # as_element() once constructed Element directly, bypassing
