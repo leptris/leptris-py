@@ -2346,9 +2346,14 @@ accel_compiled_eval(PyObject *module, PyObject *args)
 /* ---- document parse/registry seam ---------------------------------- */
 
 /* LeptrisParseOptions layout (types.h): flags, strict_mode, max_depth,
- * recover — four ints. */
-typedef struct { int flags; int strict_mode; int max_depth; int recover; }
-    CParseOptions;
+ * recover, max_entity_expansion (#2386). */
+typedef struct {
+    int flags;
+    int strict_mode;
+    int max_depth;
+    int recover;
+    size_t max_entity_expansion;
+} CParseOptions;
 
 static PyObject *
 make_registry_capsule(void)
@@ -2393,7 +2398,7 @@ accel_parse(PyObject *module, PyObject *args)
     int status = 0;
     void *doc;
     if (recover) {
-        CParseOptions opts = {0, -1, 0, 1};
+        CParseOptions opts = {0, -1, 0, 1, 0};
         doc = Fns.parse_string_ex(data, (size_t)length, &opts, &status);
     } else {
         doc = Fns.parse_string_fn(data, (size_t)length, &status);
@@ -2433,7 +2438,7 @@ accel_parse_inplace(PyObject *module, PyObject *args)
         /* Engine flags (types.h): 1 = LEPTRIS_PARSE_DROP_WS_TEXT,
          * 2 = LEPTRIS_PARSE_DTDATTR. The in-place path takes no
          * options; optioned parses copy via _ex. */
-        CParseOptions opts = {flags, -1, 0, recover ? 1 : 0};
+        CParseOptions opts = {flags, -1, 0, recover ? 1 : 0, 0};
         doc = Fns.parse_string_ex(
             (const char *)(uintptr_t)address, (size_t)length, &opts, &status);
     } else {
@@ -2468,7 +2473,7 @@ accel_parse_with_encoding(PyObject *module, PyObject *args)
     int status = 0;
     void *doc;
     if (recover) {
-        CParseOptions opts = {0, -1, 0, 1};
+        CParseOptions opts = {0, -1, 0, 1, 0};
         doc = Fns.parse_string_ex(data, (size_t)length, &opts, &status);
     } else {
         doc = Fns.parse_with_encoding((const char *)data, (size_t)length, &status);

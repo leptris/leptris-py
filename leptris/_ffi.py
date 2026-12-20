@@ -227,6 +227,7 @@ ffi.cdef(
         int strict_mode;
         int max_depth;
         int recover;
+        size_t max_entity_expansion;
     } LeptrisParseOptions;
     LeptrisDocument leptris_parse_string_ex(const char* xml, size_t length, const LeptrisParseOptions* options, int* status);
     const char* leptris_attribute_prefix(LeptrisAttribute attr);
