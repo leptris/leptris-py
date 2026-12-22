@@ -135,6 +135,13 @@ jobs:
             # docker pull path entirely.
             image_linux: "quay.io/pypa/manylinux_2_28_i686:2026.11.14-1"
             engine_json: "podman"
+            # manylinux2014 tag: the 2_28 image's AUDITWHEEL_PLAT
+            # emits manylinux_2_28 tags; the engine only needs glibc
+            # 2.12 symbols, so the 2_17 (manylinux2014) policy is
+            # compatible — point auditwheel's default at it to match
+            # the supported wheel matrix (the wheel carries the
+            # manylinux2014_i686.manylinux_2_17_i686 tags).
+            cibw_env: "AUDITWHEEL_PLAT=manylinux2014_i686"
 
           - os: ubuntu-latest
             cibw: "cp39-musllinux_i686"
@@ -162,6 +169,16 @@ jobs:
             # emulated armv7l pulls too (leptris-py#370); the tag is
             # verified single-arch arm/v7 and pulls locally.
             image_linux: "quay.io/pypa/manylinux_2_31_armv7l:2026.03.20-1"
+            # manylinux2014 tag: pypa publishes no manylinux2014
+            # armv7l image (manylinux_2_31 is the oldest). The 2_31
+            # image's glibc re-versioned pow/log/exp to GLIBC_2.29;
+            # LEPTRIS_GLIBC217_MATH=1 re-links those three calls to
+            # the GLIBC_2.4 symbols a glibc 2.17 toolchain binds
+            # (scripts/compat_glibc217_math.c), so the auditwheel
+            # default policy pointed at manylinux2014 passes (the
+            # wheel carries the manylinux2014_armv7l.manylinux_2_17_armv7l tags).
+            before_all_linux: "LEPTRIS_GLIBC217_MATH=1 bash scripts/vendor_libleptris.sh"
+            cibw_env: "AUDITWHEEL_PLAT=manylinux2014_armv7l"
           - os: ubuntu-latest
             cibw: "cp39-manylinux_ppc64le"
             # PODMAN + binfmt: the docker-emulated legs froze twice
@@ -220,7 +237,7 @@ jobs:
             cibw: "cp39-macosx*"
             engine_json: "docker"
             dist: macos-universal
-            archs: "x86_64 arm64"
+            archs: "universal2"
           - os: windows-latest
             cibw: "cp39-win_amd64"
             engine_json: "docker"
@@ -249,7 +266,7 @@ jobs:
             enable: "cpython-freethreading"
           - os: macos-latest
             cibw: "cp314t-macosx*"
-            archs: "x86_64 arm64"
+            archs: "universal2"
             dist: ft-macos-universal
             enable: "cpython-freethreading"
           - os: windows-latest
@@ -324,9 +341,10 @@ jobs:
           CIBW_PODMAN_MANYLINUX_I686_IMAGE: ${{ matrix.image_linux }}
           CIBW_CONTAINER_ENGINE: "${{ matrix.engine_json || 'docker' }}"
           CIBW_ENABLE: ${{ matrix.enable }}
-          CIBW_BEFORE_ALL_LINUX: "bash scripts/vendor_libleptris.sh"
+          CIBW_BEFORE_ALL_LINUX: ${{ matrix.before_all_linux || 'bash scripts/vendor_libleptris.sh' }}
           CIBW_BEFORE_ALL_MACOS: "bash scripts/vendor_libleptris.sh"
           CIBW_BEFORE_ALL_WINDOWS: "bash scripts/vendor_libleptris.sh"
+          CIBW_ENVIRONMENT: ${{ matrix.cibw_env }}
           # The FULL suite runs on every wheel platform (including
           # the qemu legs — 492 tests, ~2s native): wheel_smoke.py
           # stays the zero-dependency import-level check for local

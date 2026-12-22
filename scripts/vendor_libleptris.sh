@@ -86,6 +86,21 @@ if [ "$(uname -s)" = "Darwin" ]; then
     exit 0
 fi
 
+# armv7l manylinux2014 compat: pypa publishes no manylinux2014 armv7l
+# image (manylinux_2_31 is the oldest), and glibc 2.29 re-versioned
+# pow/log/exp to GLIBC_2.29 — the auditwheel manylinux2014 (glibc
+# 2.17) policy then rejects the build. Re-link those three calls to
+# the pre-2.29 GLIBC_2.4 symbols a glibc 2.17 toolchain binds.
+if [ "${LEPTRIS_GLIBC217_MATH:-0}" = "1" ]; then
+    compat_obj="$PWD/$SRC/compat_glibc217_math.o"
+    cc_bin="${CC:-cc}"
+    command -v "$cc_bin" >/dev/null 2>&1 || cc_bin=gcc
+    "$cc_bin" -O2 -fPIC -c scripts/compat_glibc217_math.c -o "$compat_obj"
+    CMAKE_FLAGS+=(
+        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--wrap=pow -Wl,--wrap=log -Wl,--wrap=exp $compat_obj"
+    )
+fi
+
 # MSVC defaults to the HOST arch: without an explicit -A the
 # vendored DLL is x64 even in ARM64/x86 wheels (untestable cross
 # legs stay green while the wheel cannot import). CIBW_ARCHS_WINDOWS
