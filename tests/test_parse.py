@@ -154,18 +154,24 @@ class TestRecover:
             )
 
     def test_mismatch_at_root_closes_and_ignores_extra_content(self):
-        # engine 1.10.11 (#2428): </b> mismatches the open root <r>,
-        # closes it and is dropped; the following <c/> is content after
-        # the closed root — ignored (libxml2 "Extra content at the end
-        # of the document"), the root commits.
+        # engine 1.10.11/1.10.12 (#2428): </b> mismatches the open root
+        # <r>, closes it and is dropped; the following <c/> is content
+        # after the closed root — ignored AND recorded (libxml2 records
+        # "Extra content at the end of the document"), the root commits.
         with Document.parse(
             "<r><a></a></b><c/></r>", recover=True
         ) as doc:
             root = doc.getroot()
             assert [c.tag for c in root] == ["a"]
-            (diag,) = doc.parse_diagnostics
-            assert diag.kind == "MISMATCHED_TAG"
-            assert "closed implicitly by </b>" in diag.message
+            assert [d.kind for d in doc.parse_diagnostics] == [
+                "MISMATCHED_TAG", "RECOVER"
+            ]
+            assert "closed implicitly by </b>" in (
+                doc.parse_diagnostics[0].message
+            )
+            assert doc.parse_diagnostics[1].message == (
+                "Extra content at the end of the document"
+            )
 
     def test_unclosed_at_eof_innermost_first(self):
         with Document.parse("<r><a><b>text", recover=True) as doc:
@@ -178,12 +184,16 @@ class TestRecover:
             ] == ["b", "a", "r"]
 
     def test_extra_close_after_root_ignored(self):
-        # engine 1.10.11 (#2428): content after the closed root is
-        # ignored and the root commits — the old #547 empty fallback
-        # no longer fires for this shape.
+        # engine 1.10.11/1.10.12 (#2428): content after the closed root
+        # is ignored and the root commits — the old #547 empty fallback
+        # no longer fires for this shape. The ignore is recorded like
+        # libxml2 ("Extra content at the end of the document").
         doc = Document.parse("<r/></x>", recover=True)
         assert doc.getroot().tag == "r"
-        assert doc.parse_diagnostics == []
+        assert [d.kind for d in doc.parse_diagnostics] == ["RECOVER"]
+        assert doc.parse_diagnostics[0].message == (
+            "Extra content at the end of the document"
+        )
         doc.close()
 
 
