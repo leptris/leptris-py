@@ -409,3 +409,10 @@ jobs:
 
       - name: Publish to PyPI (trusted publisher)
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # #442: the 1.10.14.0 upload stopped at PyPI's project-size
+          # cap after 7 of 24 files landed. A resumed run must upload
+          # the remaining files, not fail on the ones already there
+          # (PyPI keys files by name; a name that exists is already
+          # published, never re-uploaded).
+          skip-existing: true
