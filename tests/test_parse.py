@@ -119,13 +119,31 @@ class TestRecover:
         ]
         doc.close()
 
-    def test_unclosed_bare_root_still_rootless(self):
-        # EOF recovery commits only once the root has content — a
-        # bare unclosed root stays on the #547 empty fallback
+    def test_truncated_start_tag_commits_the_element(self):
+        # engine 1.10.13 (#2440): a start tag cut at EOF still creates
+        # its element like libxml2's XML_PARSE_RECOVER ("Couldn't find
+        # end of Start Tag broken") — the old #547 empty fallback.
         doc = Document.parse("<broken", recover=True)
-        assert doc.getroot() is None
-        assert doc.parse_diagnostics == []
+        assert doc.getroot().tag == "broken"
+        assert [
+            (d.kind, d.message) for d in doc.parse_diagnostics
+        ] == [
+            ("UNCLOSED_ELEMENT", "Couldn't find end of Start Tag broken")
+        ]
         doc.close()
+
+    def test_attribute_without_value_is_dropped(self):
+        # engine 1.10.13 (#2440): libxml2 drops the valueless attribute
+        # ("Specification mandates value for attribute a") and keeps the
+        # element and its content.
+        with Document.parse("<r a><b/></r>", recover=True) as doc:
+            root = doc.getroot()
+            assert root.tag == "r"
+            assert dict(root.attrib) == {}
+            assert [c.tag for c in root] == ["b"]
+            assert [
+                (d.kind, d.message) for d in doc.parse_diagnostics
+            ] == [("RECOVER", "Specification mandates value for attribute a")]
 
     def test_recover_accepts_valid_document(self):
         with Document.parse("<r><a/></r>", recover=True) as doc:
