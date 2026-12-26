@@ -121,6 +121,22 @@ class TestUpstreamV199Conformance:
             assert result.getroot().text.strip() == "kept"
             result.close()
 
+    def test_value_of_only_document_face_keeps_top_level_text(self):
+        # leptris/leptris#2450 (engine 1.10.16): the document face
+        # carries the transform's top-level nodes — a value-of-only
+        # sheet used to return an EMPTY document (tostring "") where
+        # the string face answered the text. Markup in the top-level
+        # text escapes exactly as element content.
+        transform = XSLT("""<xsl:stylesheet version="1.0"
+          xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:template match="/"><xsl:value-of select="//t"/></xsl:template>
+        </xsl:stylesheet>""")
+        with Document.parse("<doc><t>a&lt;b &amp; c</t></doc>") as source:
+            result = transform(source)
+            assert result.getroot() is None
+            assert tostring(result) == b"a&lt;b &amp; c"
+            result.close()
+
 
 class TestGoldenTransforms:
     """Golden outputs for representative XSLT constructs — chosen from
