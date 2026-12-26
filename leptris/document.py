@@ -32,6 +32,8 @@ _DIAG_KIND_NAMES = {
     9: "RECOVER",
     10: "MISMATCHED_TAG",
     11: "UNCLOSED_ELEMENT",
+    12: "UNESCAPED_LT",
+    13: "MALFORMED_ENTITY_REF",
 }
 from .error import LeptrisError, ParseError, status_message
 

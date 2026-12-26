@@ -214,6 +214,24 @@ class TestRecover:
         )
         doc.close()
 
+    def test_malformed_entity_refs_record_libxml2_diagnostics(self):
+        # engine 1.10.15 (leptris-ruby#759): the recover lane drops a
+        # malformed entity reference like libxml2 and records libxml2's
+        # FATAL message once per dropped reference.
+        with Document.parse("<r>a & b</r>", recover=True) as doc:
+            assert doc.getroot().text == "a  b"
+            assert [
+                (d.kind, d.message) for d in doc.parse_diagnostics
+            ] == [("MALFORMED_ENTITY_REF", "xmlParseEntityRef: no name")]
+
+    def test_out_of_bounds_char_ref_recovers_as_replacement_char(self):
+        # engine 1.10.15: libxml2 recovers &#x110000; with U+FFFD.
+        with Document.parse("<r>a &#x110000; b</r>", recover=True) as doc:
+            assert doc.getroot().text == "a � b"
+            assert [d.kind for d in doc.parse_diagnostics] == [
+                "MALFORMED_ENTITY_REF"
+            ]
+
 
 class TestFreshDocumentRegression:
     # leptris/leptris#550: flat-path documents misbehave until the
