@@ -154,6 +154,12 @@ ffi.cdef(
          * implicitly), and an element still open at EOF. */
         LEPTRIS_DIAG_MISMATCHED_TAG,
         LEPTRIS_DIAG_UNCLOSED_ELEMENT,
+        /* #1748 (1.9.364+): an unescaped '<' in text folded into the
+         * run; #759 (1.10.15+): a malformed entity reference dropped
+         * on the recover lane (libxml2 records its xmlParseEntityRef/
+         * CharRef FATAL message there). */
+        LEPTRIS_DIAG_UNESCAPED_LT,
+        LEPTRIS_DIAG_MALFORMED_ENTITY_REF,
         LEPTRIS_DIAG_COUNT_
     } LeptrisDiagKind;
     /* parse recover channel (#1200, 1.9.206+) */
