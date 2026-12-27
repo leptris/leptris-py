@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import List, Optional, Union
 
 from . import _ffi
+from . import document as _docmod
 from .document import Document, serialize_options
-from .element import Element
+from .element import Element, _accel
 from .error import LeptrisError, ParseError
 
 
@@ -63,6 +64,28 @@ def tostring(
     .. versionchanged:: 1.9.226.0
         added ``method``.
     """
+    # Default-arguments fast path (the serialization every caller
+    # gets with tostring(x)): exact Element/Document types, every
+    # option at its default — one accelerator call, no option
+    # plumbing, no per-call import. The general path below is
+    # unchanged for every other combination.
+    if (
+        encoding is None
+        and not pretty_print
+        and xml_declaration is None
+        and method is None
+        and not indent_html
+    ):
+        if type(element_or_document) is Element:
+            if not element_or_document.document._freed:
+                data = _accel.serialize_elem(element_or_document._raw, 0, 0)
+                if data is not None:
+                    return data
+        elif type(element_or_document) is Document:
+            if not element_or_document._freed:
+                data = _accel.serialize_doc(element_or_document._raw_addr)
+                if data is not None:
+                    return data
     ffi = _ffi.ffi
     if isinstance(element_or_document, Document):
         doc, elem = element_or_document, None
@@ -113,15 +136,11 @@ def tostring(
         and not pretty_print
         and xml_declaration in (None, False)
     ):
-        from .element import _accel
-
         data = _accel.serialize_doc(doc._raw_addr)
         if data is None:
             raise LeptrisError("serialization failed")
         return data.decode("utf-8") if encoding == "unicode" else data
     if elem is not None:
-        from .element import _accel
-
         raw = elem._raw
         if (
             _accel is not None
@@ -138,8 +157,6 @@ def tostring(
             return data
     # Options-bearing serialization: one C call (options struct
     # built in C), cffi as the fallback only.
-    from .element import _accel
-
     declaration = xml_declaration
     if declaration is None:
         declaration = c_encoding is not None
@@ -261,9 +278,6 @@ def iterparse(source, events=("end",), *, full_document: bool = False,
     requested = tuple(events) if not isinstance(events, str) else (events,)
     if requested != ("end",):
         raise ValueError("only 'end' events are supported")
-    from . import _ffi as _binding
-
-    lib, ffi = _binding.lib, _binding.ffi
     mode = 1 if full_document else 0
     flags = ((8 if skip_dup_detection else 0)
              | (16 if skip_source_positions else 0))
@@ -271,27 +285,36 @@ def iterparse(source, events=("end",), *, full_document: bool = False,
         data = source.read()
         if isinstance(data, str):
             data = data.encode("utf-8")
-        iterator = lib.leptris_iterparse_new_ex_flags(
-            data, len(data), mode, flags)
+        if _docmod._ACCEL is None and not _docmod._ACCEL_RESOLVED:
+            _docmod._resolve_accel()
+        # start + address in one C call (no cffi call, no pointer
+        # cast); free rides the same accelerator entry.
+        iterator_addr = _docmod._ACCEL.iterparse_new(data, mode, flags)
+        if iterator_addr is None:
+            raise ParseError("iterparse could not start")
+        keepalive = data
     else:
+        from . import _ffi as _binding
+
         import os
 
         path = os.fspath(source)
         if isinstance(path, str):
             path = path.encode("utf-8")
-        iterator = lib.leptris_iterparse_new_file_ex_flags(path, mode, flags)
-    if iterator == ffi.NULL:
-        raise ParseError("iterparse could not start")
+        iterator = _binding.lib.leptris_iterparse_new_file_ex_flags(
+            path, mode, flags)
+        if iterator == _binding.ffi.NULL:
+            raise ParseError("iterparse could not start")
+        iterator_addr = int(_binding.ffi.cast("uintptr_t", iterator))
+        keepalive = None
 
     sentinel = _BorrowedDocument()
-    iterator_addr = int(ffi.cast("uintptr_t", iterator))
-    from .element import _accel
+    accel = _docmod._ACCEL
 
     # leptris_iterparse_new_ex retains the buffer and reads it lazily
-    # in bounded slices; cffi drops the bytes object at call return,
-    # so the generator must hold it for the iterator's lifetime —
-    # reading freed memory otherwise (flaky mis-parses, SIGSEGV)
-    keepalive = data if hasattr(source, "read") else None
+    # in bounded slices; a bytes object dropped at call return is
+    # freed memory the iterator still reads — the generator holds it
+    # for the iterator's lifetime (flaky mis-parses, SIGSEGV).
 
     def generate():
         _ = keepalive  # capture: keeps the input buffer alive
@@ -299,11 +322,14 @@ def iterparse(source, events=("end",), *, full_document: bool = False,
             while True:
                 # next + wrap in one C call; the element is borrowed
                 # until the following call (the iterator's contract)
-                element = _accel.iterparse_next(iterator_addr, sentinel)
+                element = accel.iterparse_next(iterator_addr, sentinel)
                 if element is None:
-                    error = lib.leptris_iterparse_error(iterator)
-                    if error != ffi.NULL:
-                        message = ffi.string(error).decode(
+                    from . import _ffi as _binding
+
+                    error = _binding.lib.leptris_iterparse_error(
+                        _binding.ffi.cast("LeptrisIterparse", iterator_addr))
+                    if error != _binding.ffi.NULL:
+                        message = _binding.ffi.string(error).decode(
                             "utf-8", "replace"
                         )
                         if message:
@@ -311,7 +337,7 @@ def iterparse(source, events=("end",), *, full_document: bool = False,
                     return
                 yield ("end", element)
         finally:
-            lib.leptris_iterparse_free(iterator)
+            accel.iterparse_free(iterator_addr)
 
     return generate()
 

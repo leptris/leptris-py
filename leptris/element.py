@@ -478,6 +478,8 @@ _BIND_NAMES = (
     "leptris_plan_value_attribute_count",
     "leptris_plan_value_attributes_snapshot",
     "leptris_element_attributes_snapshot",
+    "leptris_iterparse_new_ex_flags",
+    "leptris_iterparse_free",
 )
 _accel.bind(
     [

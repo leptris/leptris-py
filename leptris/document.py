@@ -37,6 +37,28 @@ _DIAG_KIND_NAMES = {
 }
 from .error import LeptrisError, ParseError, status_message
 
+# The compiled accelerator, resolved ONCE. ``from .element import
+# _accel`` inside the per-document methods runs the import machinery
+# on every call even for an already-loaded module (~0.3us each on
+# CPython 3.10): parse(), root and close() paid three of them per
+# small-document parse — most of the binding's fixed cost over a
+# ~0.4us engine parse. element.py needs this module's names, so the
+# deferral stays, but it happens once per process.
+_ACCEL = None
+_ACCEL_RESOLVED = False
+
+
+def _resolve_accel():
+    global _ACCEL, _ACCEL_RESOLVED
+    _ACCEL_RESOLVED = True
+    try:
+        from .element import _accel
+    except ImportError:  # pragma: no cover - accelerator not built
+        _ACCEL = None
+    else:
+        _ACCEL = _accel
+    return _ACCEL
+
 
 def serialize_options(
     encoding: Optional[str] = None,
@@ -226,6 +248,29 @@ class Document:
         recover diagnostic); with ``skip_source_positions=True``
         element source columns degrade to zeros (lines still
         resolve). Defaults keep every feature ON."""
+        # One-dispatch fast path: the writable copy, the declaration
+        # sniff, the in-place engine parse, the registry and the
+        # wrapper all happen in one accelerator call. None back means
+        # the cold path below owns this input (non-UTF-8 declared
+        # encoding, unsupported type, empty input, or a parse failure
+        # whose error the cold path reports — or retries through
+        # encoding auto-detection).
+        if type(xml) is str or isinstance(xml, (bytes, bytearray)):
+            if _ACCEL is None and not _ACCEL_RESOLVED:
+                _resolve_accel()
+            accel = _ACCEL
+            if accel is not None:
+                doc = accel.parse_document(
+                    xml,
+                    recover,
+                    (1 if remove_blank_text else 0)
+                    | (2 if attribute_defaults else 0)
+                    | (8 if skip_dup_detection else 0)
+                    | (16 if skip_source_positions else 0),
+                    cls,
+                )
+                if doc is not None:
+                    return doc
         if isinstance(xml, str):
             xml = xml.encode("utf-8")
         if not isinstance(xml, (bytes, bytearray, memoryview)):
@@ -306,9 +351,10 @@ class Document:
     def root(self) -> Optional["Element"]:
         if self._freed:
             raise LeptrisError("operation on a closed document")
-        from .element import _accel
+        if _ACCEL is None and not _ACCEL_RESOLVED:
+            _resolve_accel()
 
-        return _accel.document_root(self._raw_addr, self)
+        return _ACCEL.document_root(self._raw_addr, self)
 
     def getroot(self) -> Optional["Element"]:
         return self.root
@@ -593,12 +639,12 @@ class Document:
 
     def close(self) -> None:
         if not self._freed:
-            from .element import _accel
-
+            if _ACCEL is None and not _ACCEL_RESOLVED:
+                _resolve_accel()
             registry = getattr(self, "_accel_registry", None)
             if registry is not None:
-                _accel.invalidate(registry)
-            _accel.close_document(self._raw_addr)
+                _ACCEL.invalidate(registry)
+            _ACCEL.close_document(self._raw_addr)
             self._accel_iter_cache = None
             self._freed = True
             self._ptr = _ffi.ffi.NULL
