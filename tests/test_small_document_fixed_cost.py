@@ -20,6 +20,7 @@ Two falsifiable gates:
 
 Pre-fix ratios on the development box: parse 7.3x, tostring 2.7x.
 """
+import sys
 import time
 
 import pytest
@@ -53,11 +54,18 @@ PARSE_RATIO_BOUND = 4.0
 TOSTRING_RATIO_BOUND = 2.0
 
 
+# process_time is the CPU clock on POSIX; on Windows GetProcessTimes is
+# too coarse for a ~0.4us call (40 iterations read as 0 ns, and the ratio
+# gates divided by zero on the windows legs) — there the wall clock stands
+# in, and min-of-N interleaved samples carry the ratio.
+_clock_ns = time.perf_counter_ns if sys.platform == "win32" else time.process_time_ns
+
+
 def _sample(fn, iterations):
-    start = time.process_time_ns()
+    start = _clock_ns()
     for _ in range(iterations):
         fn()
-    return (time.process_time_ns() - start) / iterations
+    return (_clock_ns() - start) / iterations
 
 
 def _interleaved_best(fns, samples=120, iterations=40):
@@ -117,6 +125,8 @@ class TestBindingOverheadRatio:
         parse_best, raw_best = _interleaved_best(
             [lambda: Document.parse(SMALL), _raw_parse_and_close]
         )
+        if raw_best == 0:
+            pytest.skip("the engine call reads as 0 ns — clock too coarse on this host")
         assert parse_best / raw_best < PARSE_RATIO_BOUND, (
             f"Document.parse {parse_best:.0f} ns vs raw accelerator "
             f"{raw_best:.0f} ns — binding overhead {parse_best / raw_best:.2f}x "
@@ -128,6 +138,8 @@ class TestBindingOverheadRatio:
         tostring_best, raw_best = _interleaved_best(
             [lambda: leptris.tostring(element), lambda: _accel.serialize_elem(element._raw, 0, 0)]
         )
+        if raw_best == 0:
+            pytest.skip("the engine call reads as 0 ns — clock too coarse on this host")
         assert tostring_best / raw_best < TOSTRING_RATIO_BOUND, (
             f"tostring {tostring_best:.0f} ns vs raw accelerator "
             f"{raw_best:.0f} ns — binding overhead "
