@@ -168,9 +168,13 @@ static struct {
     const void *(*sax_records)(void *, size_t *);
     const char *(*sax_arena)(void *, size_t *);
     void *(*xquery_eval)(void *, void *, void *);
+    /* iterparse lifecycle (one C dispatch instead of cffi
+     * new/cast/free per small-document stream) */
+    void *(*iterparse_new_ex_flags)(const char *, size_t, int, unsigned);
+    void (*iterparse_free)(void *);
 } Fns;
 
-#define FN_COUNT 80
+#define FN_COUNT 82
 
 static int bound = 0;
 static PyObject *LeptrisErrorType = NULL;
@@ -1278,6 +1282,8 @@ accel_bind(PyObject *module, PyObject *args)
     (void **)&Fns.plan_value_attribute_count,
     (void **)&Fns.plan_value_attributes_snapshot,
     (void **)&Fns.element_attributes_snapshot,
+    (void **)&Fns.iterparse_new_ex_flags,
+    (void **)&Fns.iterparse_free,
     };
     for (Py_ssize_t i = 0; i < FN_COUNT; i++) {
         PyObject *item = PyList_Check(fast)
@@ -2485,6 +2491,203 @@ accel_parse_with_encoding(PyObject *module, PyObject *args)
     if (registry == NULL)
         return NULL;
     return Py_BuildValue("(NOi)", PyLong_FromVoidPtr(doc), registry, status);
+}
+
+/* ---- one-dispatch document parse (small-document lane) --------------
+ *
+ * Document.parse used to orchestrate ~15 Python-level steps around
+ * the engine call (str encode, bytearray copy, head slice, the
+ * encoding regex, cffi from_buffer + cast, the wrapper classmethod,
+ * and two in-function imports on the teardown side). On a 281-byte
+ * document that orchestration cost ~4.3us against ~0.4us of engine
+ * parse — the binding, not the engine, owned the row.
+ *
+ * parse_document(input, recover, flags, cls) -> Document | None.
+ * Same engine lane as before for EVERY input size (a writable
+ * bytearray copy, parsed in place, retained on the wrapper), so the
+ * multi-MB in-place win is untouched; the UTF-8 declaration check,
+ * the registry capsule and the wrapper slots all happen here.
+ * Returns None (no exception) when the caller must take its cold
+ * path: a non-UTF-8 encoding declaration, an input that is not
+ * str/bytes/bytearray, an empty input, or an engine parse failure
+ * (the cold path re-parses and raises with the exact message, or
+ * retries through encoding auto-detection — error paths only). */
+#define ACCEL_DECL_SNIPPET_BYTES 512
+
+static int
+ascii_ieq(const char *a, const char *b, size_t n)
+{
+    /* strncasecmp without the POSIX header (MSVC builds) */
+    for (size_t i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static int
+is_xml_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           c == '\v';
+}
+
+/* Non-zero when the XML declaration (the only place an encoding can
+ * be declared) names an encoding outside the UTF-8 family. A BOM
+ * may precede it; anything without a leading <?xml is UTF-8 lane
+ * (the engine rejects non-UTF-8 bytes and the caller's cold path
+ * retries with auto-detection, exactly as before). */
+static int
+declared_non_utf8(const char *p, size_t n)
+{
+    if (n >= 3 && (unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+        (unsigned char)p[2] == 0xBF) {
+        p += 3;
+        n -= 3;
+    }
+    if (n < 5 || p[0] != '<' || p[1] != '?' || memcmp(p + 2, "xml", 3) != 0)
+        return 0;
+    size_t limit = n < ACCEL_DECL_SNIPPET_BYTES ? n : ACCEL_DECL_SNIPPET_BYTES;
+    const char *needle = "encoding";
+    for (size_t i = 0; i + 8 <= limit; i++) {
+        if ((p[i] != 'e' && p[i] != 'E') || !ascii_ieq(p + i, needle, 8))
+            continue;
+        size_t j = i + 8;
+        while (j < limit && is_xml_space(p[j])) j++;
+        if (j >= limit || p[j] != '=') continue;
+        j++;
+        while (j < limit && is_xml_space(p[j])) j++;
+        if (j >= limit || (p[j] != '"' && p[j] != '\'')) continue;
+        const char quote = p[j];
+        j++;
+        size_t start = j;
+        while (j < limit && p[j] != quote) j++;
+        if (j >= limit || j == start)
+            return 0; /* unterminated or empty: the old regex skipped it */
+        size_t len = j - start;
+        const char *v = p + start;
+        if (len == 5 && ascii_ieq(v, "utf-8", 5)) return 0;
+        if (len == 4 && ascii_ieq(v, "utf8", 4)) return 0;
+        if (len == 9 && ascii_ieq(v, "us-ascii", 9)) return 0;
+        if (len == 5 && ascii_ieq(v, "ascii", 5)) return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static PyObject *
+accel_parse_document(PyObject *module, PyObject *args)
+{
+    PyObject *input, *cls;
+    int recover, flags;
+    if (!PyArg_ParseTuple(args, "OpiO", &input, &recover, &flags, &cls))
+        return NULL;
+    if (!bound) {
+        PyErr_SetString(LeptrisErrorType, "accelerator is not bound");
+        return NULL;
+    }
+    /* Stable-ABI extraction only (the extension builds against the
+     * 3.9 limited API): str -> UTF-8 bytes (one copy), bytes read in
+     * place, bytearray via the byte-array accessors. */
+    const char *src;
+    Py_ssize_t length;
+    PyObject *encoded = NULL;
+    char *raw = NULL;
+    if (PyUnicode_Check(input)) {
+        encoded = PyUnicode_AsUTF8String(input);
+        if (encoded == NULL) return NULL;
+        if (PyBytes_AsStringAndSize(encoded, &raw, &length) < 0) {
+            Py_DECREF(encoded);
+            return NULL;
+        }
+        src = raw;
+    } else if (PyBytes_Check(input)) {
+        if (PyBytes_AsStringAndSize(input, &raw, &length) < 0)
+            return NULL;
+        src = raw;
+    } else if (PyByteArray_Check(input)) {
+        src = PyByteArray_AsString(input);
+        if (src == NULL) return NULL;
+        length = PyByteArray_Size(input);
+    } else {
+        Py_RETURN_NONE; /* memoryview & friends: the caller's cold path */
+    }
+    if (length == 0 || declared_non_utf8(src, (size_t)length)) {
+        Py_XDECREF(encoded);
+        Py_RETURN_NONE;
+    }
+    /* The engine parses the WRITABLE buffer in place and retains
+     * pointers into it until document_free — a private copy, never
+     * the caller's object, kept alive on the wrapper. */
+    PyObject *buffer = PyByteArray_FromStringAndSize(src, length);
+    Py_XDECREF(encoded);
+    if (buffer == NULL) return NULL;
+    char *writable = PyByteArray_AsString(buffer);
+    if (writable == NULL) {
+        Py_DECREF(buffer);
+        return NULL;
+    }
+    int status = 0;
+    void *doc;
+    if (recover || flags) {
+        CParseOptions opts = {flags, -1, 0, recover ? 1 : 0, 0};
+        doc = Fns.parse_string_ex(writable, (size_t)length, &opts, &status);
+    } else {
+        doc = Fns.parse_string_inplace_fn(writable, (size_t)length, &status);
+    }
+    if (doc == NULL) {
+        Py_DECREF(buffer);
+        Py_RETURN_NONE; /* the caller's cold path parses again & raises */
+    }
+    Fns.document_root(doc); /* promote flat-path documents (#550) */
+    PyObject *registry = make_registry_capsule();
+    if (registry == NULL) {
+        Py_DECREF(buffer);
+        return NULL;
+    }
+    PyObject *wrapped = PyObject_CallMethod(
+        cls, "_from_parts", "LOO", (long long)(intptr_t)doc, registry, buffer);
+    Py_DECREF(registry);
+    Py_DECREF(buffer);
+    return wrapped;
+}
+
+/* iterparse_new(data, mode, flags) -> iterator address (int) | None.
+ * The iterator borrows the caller's bytes buffer for its whole
+ * lifetime (the Python wrapper keeps it alive on the generator) —
+ * same contract as the cffi call this replaces, minus the per-call
+ * cffi call, pointer cast and free. */
+static PyObject *
+accel_iterparse_new(PyObject *module, PyObject *args)
+{
+    const char *data;
+    Py_ssize_t length;
+    int mode;
+    unsigned flags;
+    if (!PyArg_ParseTuple(args, "y#iI", &data, &length, &mode, &flags))
+        return NULL;
+    if (!bound) {
+        PyErr_SetString(LeptrisErrorType, "accelerator is not bound");
+        return NULL;
+    }
+    if (length == 0) Py_RETURN_NONE;
+    void *it = Fns.iterparse_new_ex_flags(data, (size_t)length, mode, flags);
+    if (it == NULL) Py_RETURN_NONE;
+    return PyLong_FromVoidPtr(it);
+}
+
+/* iterparse_free(address) -> None */
+static PyObject *
+accel_iterparse_free(PyObject *module, PyObject *args)
+{
+    unsigned long long address;
+    if (!PyArg_ParseTuple(args, "K", &address))
+        return NULL;
+    if (bound && address != 0)
+        Fns.iterparse_free((void *)(uintptr_t)address);
+    Py_RETURN_NONE;
 }
 
 /* parse_file(path_bytes) -> (address | None, registry | None, status) */
@@ -3792,6 +3995,12 @@ static PyMethodDef accel_methods[] = {
      "parse(data, recover) -> (address|None, registry|None, status)"},
     {"parse_with_encoding", accel_parse_with_encoding, METH_VARARGS,
      "parse_with_encoding(data, recover) -> (address|None, registry|None, status)"},
+    {"iterparse_new", accel_iterparse_new, METH_VARARGS,
+     "iterparse_new(data, mode, flags) -> iterator address | None"},
+    {"iterparse_free", accel_iterparse_free, METH_VARARGS,
+     "iterparse_free(address) -> None"},
+    {"parse_document", accel_parse_document, METH_VARARGS,
+     "parse_document(input, recover, flags, cls) -> Document | None"},
     {"parse_inplace", accel_parse_inplace, METH_VARARGS,
      "parse_inplace(address, length, recover, flags) -> (address|None, registry|None, status)"},
     {"parse_file", accel_parse_file, METH_VARARGS,
