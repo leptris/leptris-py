@@ -1681,6 +1681,40 @@ accel_clear_attrib_cache(PyObject *module, PyObject *element)
     Py_RETURN_NONE;
 }
 
+/* rebase(element, address, document) -> None: re-home a wrapper onto
+ * another native node. Cross-document append lands the subtree in a
+ * new document's pool (leptris_document_adopt_move); the caller's
+ * wrapper must follow the installed node, forget every cache derived
+ * from the old node, and move from the source document's registry to
+ * the target's (the source closing must not poison it). */
+static PyObject *
+accel_rebase(PyObject *module, PyObject *args)
+{
+    PyObject *element, *document;
+    unsigned long long address;
+    if (!PyArg_ParseTuple(args, "OKO", &element, &address, &document))
+        return NULL;
+    if (!PyObject_TypeCheck(element, ElementType)) {
+        PyErr_SetString(PyExc_TypeError, "expected an Element");
+        return NULL;
+    }
+    AccelElement *el = (AccelElement *)element;
+    registry_unlink(el);
+    el->raw = (void *)(uintptr_t)address;
+    PyObject *tmp = el->ptr;
+    Py_INCREF(Py_None);
+    el->ptr = Py_None;
+    Py_XDECREF(tmp);
+    Py_INCREF(document);
+    tmp = el->document;
+    el->document = document;
+    Py_XDECREF(tmp);
+    Py_CLEAR(el->cached_tag);
+    Py_CLEAR(el->cached_attrib);
+    registry_link(registry_of(document), el);
+    Py_RETURN_NONE;
+}
+
 /* iterparse_next(iterator_address, sentinel) -> Element | None.
  * Drives leptris_iterparse_next and wraps the borrowed element in
  * one C call — the Python generator only resumes and yields. The
@@ -4031,6 +4065,9 @@ static PyMethodDef accel_methods[] = {
      "clear_iter_cache(document) -> drop the document's cached subtree walks"},
     {"clear_attrib_cache", (PyCFunction)accel_clear_attrib_cache, METH_O,
      "clear_attrib_cache(element) -> drop this wrapper's cached attrib dict"},
+    {"rebase", accel_rebase, METH_VARARGS,
+     "rebase(element, address, document) -> re-home a wrapper onto"
+     " another node/document (cross-document adopt_move)"},
     {"plan_shape_build", accel_plan_shape_build, METH_VARARGS,
      "plan_shape_build(plans, callback_type) -> capsule"},
     {"plan_convert", accel_plan_convert, METH_VARARGS,

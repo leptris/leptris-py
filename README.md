@@ -296,6 +296,20 @@ default.
 
 ## Migrating from lxml
 
+`leptris.etree` is an lxml-compatible facade for libraries that
+already switch between etree implementations: `etree.Element(tag,
+attrib=None, nsmap=None, **extra)` builds an element without a
+Document, `etree.SubElement(parent, tag)`, `etree.XMLParser(recover=True,
+huge_tree=True, remove_blank_text=True, ...)`, `etree.parse(source,
+parser=...)`, `etree.fromstring`, `etree.tostring`,
+`etree.register_namespace(prefix, uri)` and `etree.XMLSchema(file=...)`
+(`XSD.from_file`). `Element.append` / `Element.insert` move an
+element built in another document into the target tree (one-pass
+re-home), and Clark-notation names (`"{uri}local"`) written through
+`create_element` / `create_child` / `set` emit the namespace
+declaration the output needs (`register_namespace` picks the prefix),
+so the serialized tree is always well-formed.
+
 | lxml | leptris | Notes |
 |---|---|---|
 | `etree.fromstring` / `etree.XML` | `fromstring` / `XML` | |
@@ -310,7 +324,7 @@ default.
 | `elem.xpath(expr, namespaces=…)` | same | plus `variables={…}` (leptris extension) |
 | `etree.c14n` / `etree.XInclude` | `c14n(…)` / `doc.process_xinclude()` | |
 | `etree.XMLSyntaxError` | `ParseError` | XPath failures raise `XPathError`; XSLT raises `XSLTError`, XQuery `XQueryError` — all subclass `LeptrisError` |
-| `etree.Element`/`SubElement`/`append`/`set` | **create path** | `Document.create()` + `create_element(name)` + `set_root()` (returns the installed element; foreign parentless elements adopt by copy, 1.9.298+), `Element.create_child(name)`/`append(el)`/`set(name, value)` + the `.text` setter — libleptris 1.9.216+; `remove` via `Document.remove_*` (doctype/child) |
+| `etree.Element`/`SubElement`/`append`/`set` | `leptris.etree` or the **create path** | `etree.Element(tag)`/`etree.SubElement(parent, tag)` build without a Document; `Element.append`/`insert` adopt a child from another document; otherwise `Document.create()` + `create_element(name)` + `set_root()` (returns the installed element; foreign parentless elements adopt by copy, 1.9.298+), `Element.create_child(name)`/`append(el)`/`set(name, value)` + the `.text` setter — libleptris 1.9.216+; `remove` via `Document.remove_*` (doctype/child); Clark `"{uri}local"` names write namespace declarations |
 | document-level comments / PIs | `doc.toplevel_comments()` / `doc.toplevel_pis()` | prolog then epilog; requires libleptris 1.9.3+ |
 | `etree.iterparse` | `leptris.iterparse(source, full_document=False)` | bounded by the largest subtree; yields `("end", element)`; elements borrowed until the next yield; tags resolve namespaces (Clark notation, libleptris 1.9.4+). **Truncated or malformed input raises ParseError** (both modes, libleptris 1.9.15+). `full_document=True` yields every element in completion order. Perf opt-outs: `skip_dup_detection=True` / `skip_source_positions=True` (libleptris 1.9.284+, ~48% faster on diagnostics-free streams) |
 | smart strings | plain `str` | XPath string/attribute results |
@@ -351,6 +365,10 @@ default.
 - `leptris/api.py` — `fromstring`/`parse`/`tostring`/`c14n`/
   `iterparse`
 - `leptris/sax.py` — SAX one-shot and streaming
+- `leptris/etree.py` — lxml-compatible facade (`Element` /
+  `SubElement`, `XMLParser`, `XMLSchema(file=...)`,
+  `register_namespace`); `leptris/_clark.py` — the Clark-notation
+  write helpers that emit namespace declarations
 - `tests/` — pytest suite (`pytest` with `LEPTRIS_LIB_PATH` set)
 - `benchmarks/` — matrix vs lxml/ElementTree/minidom (`pip install
   .[bench]`, then `python -m benchmarks.matrix`)

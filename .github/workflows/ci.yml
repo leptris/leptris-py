@@ -24,7 +24,10 @@ jobs:
     # settle; never gates the merge. 3.15 went stable (leptris-py#361:
     # its alpha.3 pin no longer exists in the actions/python-versions
     # manifest, and stable-3.15 coverage moved to the main matrix);
-    # the canary now tracks 3.16.
+    # the canary now tracks 3.16. continue-on-error stays: a real
+    # canary regression shows as a red job without blocking the
+    # workflow, while the cffi probe below skips the leg cleanly
+    # (leptris-py#450) instead of failing on the dependency build.
     name: pytest (ubuntu, 3.16 canary)
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -33,7 +36,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.16.0-alpha.2"
+      # leptris-py#450: the binding is built on cffi, and cffi has no
+      # release that builds on 3.16 yet ('Py_FileSystemDefaultEncoding'
+      # was removed from the C-API headers). Probe the dependency in
+      # its own step so a failure is attributed to cffi, not to leptris:
+      # the build/test steps are skipped with a warning + summary note.
+      # When cffi ships 3.16 support the probe succeeds and the full leg
+      # runs again automatically.
+      - name: Probe cffi on 3.16
+        id: cffi
+        shell: bash
+        run: |
+          if python -m pip install cffi; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=3.16 canary skipped::cffi has no release that builds on 3.16 yet; skipping the canary — revisit when cffi ships 3.16 support"
+            {
+              echo "### 3.16 canary skipped: cffi cannot build on 3.16"
+              echo ""
+              echo "cffi has no release that builds on Python 3.16 yet; skipping the canary — revisit when cffi ships 3.16 support."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build libleptris from the pinned release tarball
+        if: steps.cffi.outputs.available == 'true'
         shell: bash
         run: |
           set -e
@@ -50,13 +76,14 @@ jobs:
           LIB=$(find build -type f -o -type l 2>/dev/null | grep -iE '(lib)?leptris\.(dylib|so|dll)$' | head -1)
           echo "LEPTRIS_LIB_PATH=$PWD/$LIB" >> "$GITHUB_ENV"
       - name: Install and test the binding
+        if: steps.cffi.outputs.available == 'true'
         shell: bash
         run: |
           # leptris-py#316: the floating pytest broke on 3.15.0-alpha
           # (frozendict NameError in pytest's own assertion import),
           # drowning the canary so it could not report OUR regressions.
           # Pin to the pytest line known green on this interpreter.
-          python -m pip install "pytest<8.4" cffi setuptools
+          python -m pip install "pytest<8.4" setuptools
           python setup.py build_ext --inplace
           python -m pytest tests/ -q
         env:
