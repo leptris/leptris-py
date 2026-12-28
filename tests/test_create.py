@@ -68,13 +68,28 @@ class TestElementBuild:
         root.append(child)
         assert tostring(doc) == b"<r><c/></r>"
 
-    def test_append_requires_same_document(self):
+    def test_append_adopts_foreign_element(self):
+        # Cross-document append moves the subtree into the target
+        # document (lxml's cross-tree append semantics; the engine
+        # re-homes it in one pass via leptris_document_adopt_move).
         doc = Document.create()
         other = Document.create()
         root = doc.create_element("r")
         doc.set_root(root)
         stray = other.create_element("c")
-        with pytest.raises(ValueError, match="different document"):
+        root.append(stray)
+        assert tostring(doc) == b"<r><c/></r>"
+        assert stray.document is doc
+        assert stray.getparent().tag == "r"
+
+    def test_append_closed_foreign_document_rejected(self):
+        doc = Document.create()
+        other = Document.create()
+        root = doc.create_element("r")
+        doc.set_root(root)
+        stray = other.create_element("c")
+        other.close()
+        with pytest.raises(LeptrisError, match="closed"):
             root.append(stray)
 
     def test_append_type_check(self):

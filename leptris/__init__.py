@@ -38,6 +38,7 @@ from .schematron import Schematron, SchematronError
 from .xquery import XQuery
 from .xslt import XSLT
 from .node import Node
+from . import etree
 
 __all__ = [
     "Document",
@@ -70,4 +71,5 @@ __all__ = [
     "tostring",
     "html",
     "sax",
+    "etree",
 ]

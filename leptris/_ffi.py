@@ -279,6 +279,27 @@ ffi.cdef(
     int    leptris_node_line(LeptrisNodeRef node);
     char* leptris_element_serialize(LeptrisElement elem, LeptrisSerializeOptions* options);
 
+    /* namespace declarations + binds (#186): the Clark-notation
+     * write path (create_element / create_child / set) emits the
+     * declarations an lxml-shaped caller expects */
+    LeptrisStatus leptris_element_add_namespace_definition(
+        LeptrisElement elem, const char* prefix, const char* href);
+    LeptrisStatus leptris_element_set_namespace(
+        LeptrisElement elem, const char* uri);
+    size_t leptris_element_namespace_count(LeptrisElement elem);
+    const char* leptris_element_namespace_decl_prefix(LeptrisElement elem,
+                                                      size_t index);
+    const char* leptris_element_namespace_decl_uri(LeptrisElement elem,
+                                                  size_t index);
+    const char* leptris_element_namespace_for_prefix(LeptrisElement elem,
+                                                     const char* prefix);
+    /* cross-document move (#1548): re-home a subtree into dest_doc
+     * in one pass; the source loses the subtree (rootless when it
+     * was the source root) */
+    LeptrisStatus leptris_document_adopt_move(
+        LeptrisDocument dest_doc, LeptrisDocument src_doc,
+        LeptrisElement element, LeptrisElement* moved_out);
+
     const char* leptris_text_node_get_content(LeptrisNodeRef node);
     const char* leptris_comment_node_get_content(LeptrisNodeRef node);
     const char* leptris_cdata_node_get_content(LeptrisNodeRef node);

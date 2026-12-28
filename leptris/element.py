@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from typing import Iterator, Optional
 
-from . import _ffi
+from . import _clark, _ffi
 from .error import LeptrisError
 
 _QNAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]*$")
@@ -78,6 +78,11 @@ class _ElementMethods:
         is built through the single-crossing
         ``leptris_element_new_with_attributes`` entry.
 
+        Clark-notation names and attribute keys (``"{uri}local"``)
+        are accepted; the namespace declaration the serialized
+        output needs is emitted (see
+        :meth:`Document.create_element`).
+
         .. versionadded:: 1.9.216.0
         """
         self._check_alive()
@@ -90,6 +95,13 @@ class _ElementMethods:
         document = self._document
         if document is None or document._freed:
             raise LeptrisError("operation on a closed document")
+
+        if name[:1] == b"{" or (
+            attrs
+            and isinstance(attrs, dict)
+            and any(_clark.is_clark(str(k)) for k in attrs)
+        ):
+            return self._create_clark_child(name, attrs)
         if attrs:
             child = document.create_element(name, attrs)
             rc = _ffi.lib.leptris_element_append_child(
@@ -111,19 +123,89 @@ class _ElementMethods:
             document,
         )
 
+    def _create_clark_child(self, name: bytes, attrs) -> "Element":
+        """Clark-aware child construction: create the element with
+        its local name (so the parent's in-scope declarations are
+        visible once attached), attach it, then bind the namespace
+        and set Clark attributes."""
+        document = self._document
+        if attrs is not None and not isinstance(attrs, dict):
+            raise TypeError("attrs must be a dict or None")
+        if name[:1] == b"{":
+            namespace_uri, local = _clark.split(name.decode("utf-8"))
+        else:
+            namespace_uri, local = None, name.decode("utf-8")
+        plain_attrs = None
+        clark_attrs = []
+        if attrs:
+            plain_attrs = {}
+            for attr_name, attr_value in attrs.items():
+                text_name = str(attr_name)
+                if _clark.is_clark(text_name):
+                    attr_uri, attr_local = _clark.split(text_name)
+                    clark_attrs.append((attr_uri, attr_local, attr_value))
+                else:
+                    plain_attrs[text_name] = attr_value
+        child = document.create_element(local, plain_attrs)
+        rc = _ffi.lib.leptris_element_append_child(
+            self._cd(), child._cd()
+        )
+        if rc != 0:
+            raise LeptrisError(f"append failed (status {rc})")
+        if namespace_uri is not None:
+            _clark.bind_element_namespace(child._cd(), namespace_uri)
+        for attr_uri, attr_local, attr_value in clark_attrs:
+            if attr_uri:
+                child.set(f"{{{attr_uri}}}{attr_local}", attr_value)
+            else:
+                child.set(attr_local, attr_value)
+        _accel.clear_iter_cache(document)
+        return child
+
+    def _adopt_foreign(self, child: "Element") -> None:
+        """Move a foreign child's subtree into this element's
+        document in one engine pass (``leptris_document_adopt_move``,
+        libleptris 1.10+, #1548): the source loses the subtree and
+        the caller's element object is re-homed onto the moved node
+        (lxml's cross-tree ``append`` moves the element)."""
+        from .document import Document
+
+        document = self._document
+        source = child._document
+        if source is None or not isinstance(source, Document):
+            raise TypeError("cannot adopt an element with no owning document")
+        if source.closed:
+            raise LeptrisError("operation on a closed document")
+        ffi = _ffi.ffi
+        moved = ffi.new("LeptrisElement*")
+        rc = _ffi.lib.leptris_document_adopt_move(
+            document._cd(), source._cd(), child._cd(), moved
+        )
+        if rc != 0:
+            raise LeptrisError(f"adopt failed (status {rc})")
+        _accel.clear_iter_cache(source)
+        _accel.rebase(
+            child, int(ffi.cast("uintptr_t", moved[0])), document
+        )
+
     def append(self, child) -> None:
-        """Append an element created through the same document
-        (libleptris 1.9.216+).
+        """Append a child element.
+
+        A child owned by another document is MOVED into this
+        element's document (libleptris 1.10+: one-pass re-home,
+        ``leptris_document_adopt_move``) and the caller's element
+        object follows the installed node — lxml's cross-tree
+        ``append`` semantics; a child already in this document is
+        appended (or moved here from its current parent).
 
         .. versionadded:: 1.9.216.0
         """
         self._check_alive()
-        from .document import Document
-
         if not isinstance(child, Element):
             raise TypeError("expected an Element")
+        child._check_alive()
         if child._document is not self._document:
-            raise ValueError("child belongs to a different document")
+            self._adopt_foreign(child)
         rc = _ffi.lib.leptris_element_append_child(
             self._cd(), child._cd()
         )
@@ -131,12 +213,67 @@ class _ElementMethods:
             raise LeptrisError(f"append failed (status {rc})")
         _accel.clear_iter_cache(self._document)
 
+    def insert(self, index: int, child) -> None:
+        """Insert ``child`` before this element's child at
+        ``index`` (lxml's ``.insert()``).
+
+        ``index`` follows list semantics — negative indices count
+        from the end and clamp at the start, an index past the last
+        child appends. A child owned by another document is moved
+        into this element's document (see :meth:`append`).
+        """
+        self._check_alive()
+        if not isinstance(child, Element):
+            raise TypeError("expected an Element")
+        child._check_alive()
+        if not isinstance(index, int):
+            raise TypeError("index must be an int")
+        if child._document is not self._document:
+            self._adopt_foreign(child)
+        count = _ffi.lib.leptris_element_child_count(self._cd())
+        if index < 0:
+            index += count
+        if index < 0:
+            index = 0
+        if index >= count:
+            rc = _ffi.lib.leptris_element_append_child(
+                self._cd(), child._cd()
+            )
+        else:
+            sibling = _ffi.lib.leptris_element_child(self._cd(), index)
+            if sibling == child._cd():
+                # already at this position: lxml insert is a no-op
+                return
+            rc = _ffi.lib.leptris_element_insert_before(
+                sibling, child._cd()
+            )
+        if rc != 0:
+            raise LeptrisError(f"insert failed (status {rc})")
+        _accel.clear_iter_cache(self._document)
+
     def set(self, name, value) -> None:
         """Set an attribute (lxml's ``.set()``; libleptris 1.9.216+).
+
+        A Clark-notation attribute name (``"{uri}local"``) is
+        accepted: a namespace declaration is emitted on the element
+        (reusing an in-scope prefix, a registered one, or a fresh
+        ``nsN`` prefix) so the serialized attribute is well-formed
+        and :meth:`get` answers the Clark spelling.
 
         .. versionadded:: 1.9.216.0
         """
         self._check_alive()
+        name_text = None
+        if isinstance(name, str):
+            name_text = name
+        elif isinstance(name, bytes):
+            try:
+                name_text = name.decode("utf-8")
+            except UnicodeDecodeError:
+                name_text = None
+        if name_text is not None and name_text[:1] == "{":
+            uri, local = _clark.split(name_text)
+            name = _clark.attribute_qname(self._cd(), uri, local)
         if isinstance(name, str):
             name = name.encode("utf-8")
         if isinstance(value, str):

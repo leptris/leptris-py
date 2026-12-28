@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from typing import List, Optional, Tuple
 
-from . import _ffi
+from . import _clark, _ffi
 
 from collections import namedtuple
 
@@ -119,6 +119,15 @@ class Document:
         the element and all its attributes are built in ONE C call
         (``leptris_element_new_with_attributes``).
 
+        A Clark-notation name (``"{uri}local"``, the form parsed
+        tags report) and Clark-notation attribute keys are accepted:
+        the namespace declaration the serialized output needs is
+        emitted (reusing an in-scope declaration, a prefix registered
+        through :func:`leptris.etree.register_namespace`, or a fresh
+        ``nsN`` prefix), so the result reads back as ``{uri}local``
+        and serializes as well-formed XML.  Malformed Clark names
+        raise ValueError.
+
         Attach it with :meth:`set_root`, or build in place with
         :meth:`Element.create_child`.
 
@@ -134,9 +143,30 @@ class Document:
             raise ValueError("element name must be a non-empty str")
         from .element import _accel
 
+        namespace_uri = None
+        if name[:1] == b"{":
+            namespace_uri, local = _clark.split(name.decode("utf-8"))
+            name = local.encode("utf-8")
+
+        clark_attrs = None
         if attrs:
             if not isinstance(attrs, dict):
                 raise TypeError("attrs must be a dict or None")
+            if any(_clark.is_clark(str(attr_name)) for attr_name in attrs):
+                plain_attrs = {}
+                clark_attrs = []
+                for attr_name, attr_value in attrs.items():
+                    text_name = str(attr_name)
+                    if _clark.is_clark(text_name):
+                        attr_uri, attr_local = _clark.split(text_name)
+                        clark_attrs.append(
+                            (attr_uri, attr_local, str(attr_value))
+                        )
+                    else:
+                        plain_attrs[text_name] = attr_value
+                attrs = plain_attrs
+
+        if attrs:
             names = list(attrs)
             name_arr = _ffi.ffi.new("const char*[]", len(names))
             value_arr = _ffi.ffi.new("const char*[]", len(names))
@@ -162,11 +192,22 @@ class Document:
             raw = _ffi.lib.leptris_element_create(self._cd(), name)
         if raw == _ffi.ffi.NULL:
             raise LeptrisError("element_create failed")
-        return _accel.create(
+        if namespace_uri is not None:
+            _clark.bind_element_namespace(raw, namespace_uri)
+        element = _accel.create(
             int(_ffi.ffi.cast("uintptr_t", raw)),
             _ffi.ffi.cast("LeptrisElement", raw),
             self,
         )
+        if clark_attrs:
+            for attr_uri, attr_local, attr_value in clark_attrs:
+                if attr_uri:
+                    element.set(
+                        f"{{{attr_uri}}}{attr_local}", attr_value
+                    )
+                else:
+                    element.set(attr_local, attr_value)
+        return element
 
     def set_root(self, element):
         """Attach ``element`` as this document's root; returns the
