@@ -22,24 +22,36 @@ class XSDErrorEntry(str):
 
     A ``str`` subclass whose text is the engine's message (so code
     that treated ``error_log`` entries as strings keeps working)
-    with lxml's ``_LogEntry`` attributes exposed: ``message``,
-    ``line``, ``column``, ``level`` and ``type`` (the engine's
-    failure class, e.g. ``"attribute-use"``).
+    plus the structured finding fields (``leptris_xsd_error_report``):
+
+    - ``message``: the same text ``str(entry)`` returns;
+    - ``line`` / ``column``: the instance source position (1-based,
+      0 when unknown);
+    - ``level``: always 2 — lxml's ``ErrorLevels.ERROR``;
+    - ``type``: lxml's log-entry failure class (alias of ``kind``);
+    - ``kind``: the engine's stable failure class (``"element-decl"``,
+      ``"attribute-use"``, ``"content-model"``, ``"simpleType-facet"``,
+      ``"type-resolution"``, ``"assertion"``,
+      ``"identity-constraint"``);
+    - ``component``: the declaring schema component's name, or None.
     """
 
-    def __new__(cls, message, *, line=0, column=0, kind=None):
-        self = super().__new__(cls, message)
-        self.message = message
-        self.line = line
-        self.column = column
-        self.level = 2  # lxml's ERROR level
-        self.type = kind
-        self.kind = kind
-        return self
+    level = 2
 
-    def __repr__(self):
+    def __new__(cls, message, *, line=0, column=0, kind=None,
+                component=None):
+        entry = super().__new__(cls, message)
+        entry.message = message
+        entry.line = line
+        entry.column = column
+        entry.type = kind
+        entry.kind = kind
+        entry.component = component
+        return entry
+
+    def __repr__(self) -> str:
         return (
-            f"XSDErrorEntry(message={self.message!r}, line={self.line},"
+            f"XSDErrorEntry({str(self)!r}, line={self.line},"
             f" column={self.column}, kind={self.kind!r})"
         )
 
@@ -134,6 +146,12 @@ class XSD(_engine.CompiledSource):
         spellings), text lexical checks for simple-typed elements,
         and child content models.
 
+        An Element riding a rootless document — built by
+        :meth:`Document.create_element` or ``etree.Element(tag)``,
+        never attached — is validated as the root of a COPY of its
+        subtree: the engine's validator walks a document root, and
+        the caller's element (and its document) is left untouched.
+
         Failures accumulate on the schema and enumerate through
         :attr:`error_log` (the next :meth:`validate` replaces them).
 
@@ -196,14 +214,18 @@ class XSD(_engine.CompiledSource):
     def error_log(self):
         """Every failure from the last :meth:`validate` call (empty
         for a valid document), as :class:`XSDErrorEntry` records —
-        str-compatible messages with lxml's ``message`` / ``line`` /
-        ``column`` / ``level`` / ``type`` attributes."""
+        ``str`` subclasses carrying the engine message plus lxml's
+        ``message`` / ``line`` / ``column`` / ``level`` / ``type``
+        and the engine's ``kind`` / ``component``."""
         lib, ffi = _ffi.lib, _ffi.ffi
-        records = ffi.new("LeptrisXsdErrorRecord**")
-        count = lib.leptris_xsd_error_report(self._handle, records)
+        records_out = ffi.new("const LeptrisXsdErrorRecord**")
+        count = lib.leptris_xsd_error_report(self._handle, records_out)
         out = []
+        if count == 0 or records_out[0] == ffi.NULL:
+            return out
+        records = records_out[0]
         for index in range(count):
-            record = records[0][index]
+            record = records[index]
             message = (
                 ffi.string(record.message).decode("utf-8", "replace")
                 if record.message != ffi.NULL
@@ -214,12 +236,18 @@ class XSD(_engine.CompiledSource):
                 if record.kind != ffi.NULL
                 else None
             )
+            component = (
+                ffi.string(record.component).decode("utf-8", "replace")
+                if record.component != ffi.NULL
+                else None
+            )
             out.append(
                 XSDErrorEntry(
                     message,
                     line=int(record.line),
                     column=int(record.column),
                     kind=kind,
+                    component=component,
                 )
             )
         return out

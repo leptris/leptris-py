@@ -8,12 +8,19 @@ this module without an adapter of their own:
   hidden document until it is appended to a tree);
 - :meth:`~leptris.Element.append` / :meth:`~leptris.Element.insert`
   move elements between trees (lxml's cross-tree move semantics);
+  :meth:`~leptris.Element.remove` detaches a child, and element
+  equality is identity on the underlying node (``parent[0] == child``);
 - :class:`XMLParser` carries the parse options and :func:`parse` /
-  :func:`fromstring` accept it;
+  :func:`fromstring` accept it; a strict parse rejects an undeclared
+  namespace prefix with :class:`XMLSyntaxError` (lxml parity);
 - :func:`register_namespace` picks the prefixes used when Clark
   names (``"{uri}local"``) are written;
 - :class:`XMLSchema` wraps :class:`leptris.xsd.XSD` with lxml's
-  ``file=`` keyword.
+  ``file=`` keyword; ``validate`` accepts an Element built by
+  :func:`Element` (document-less), and ``error_log`` entries carry
+  ``.message`` (plus ``.line`` / ``.column`` / ``.kind``);
+- :class:`XPathEvalError` is the etree spelling of the binding's
+  :class:`~leptris.XPathError`.
 
 Clark-notation names are accepted by the create path
 (:func:`Element`, :func:`SubElement`, :meth:`.set()`); the namespace
@@ -30,7 +37,7 @@ from . import _clark
 from .api import tostring as _tostring
 from .document import Document
 from .element import Element as _CoreElement
-from .error import LeptrisError, ParseError, XPathEvalError, XSDError
+from .error import LeptrisError, ParseError, XPathError, XSDError
 from .xsd import XSD
 
 __all__ = [
@@ -44,6 +51,7 @@ __all__ = [
     "XMLSchema",
     "XMLSchemaError",
     "XMLSyntaxError",
+    "XPathError",
     "XPathEvalError",
     "fromstring",
     "iselement",
@@ -54,6 +62,11 @@ __all__ = [
 
 # lxml's etree.XMLSyntaxError is the parse error type
 XMLSyntaxError = ParseError
+
+# lxml's etree.XPathEvalError: the binding raises XPathError (and
+# its XPathEvalError subclass), so the etree spelling aliases
+# XPathError and every XPath failure is catchable under either name.
+XPathEvalError = XPathError
 
 
 class XMLSchemaError(XSDError):
@@ -331,6 +344,9 @@ def fromstring(text, parser=None):
     """Parse XML from a str or bytes; returns the root Element.
 
     ``parser`` is an :class:`XMLParser` (or ``None`` for defaults).
+    A strict parse (``recover=False``, the default) raises
+    :class:`XMLSyntaxError` on an undeclared namespace prefix, as
+    lxml does; ``recover=True`` keeps the best-effort tree.
     """
     document = Document.parse(text, **_parser_kwargs(parser))
     return document.getroot()
@@ -344,7 +360,8 @@ def parse(source, parser=None, base_url=None):
     ``parser`` is an :class:`XMLParser` carrying the parse options
     (when its options are all default, a path parse keeps the
     file-backed fast path).  ``base_url`` is accepted for lxml API
-    compatibility and ignored.
+    compatibility and ignored.  A strict parse raises
+    :class:`XMLSyntaxError` on an undeclared namespace prefix.
     """
     kwargs = _parser_kwargs(parser)
     if hasattr(source, "read"):
@@ -434,7 +451,12 @@ class XMLSchema:
             raise XMLSchemaError(str(error)) from error
 
     def validate(self, etree):
-        """Validate a Document or Element against the schema."""
+        """Validate a Document or Element against the schema.
+
+        An Element built by :func:`Element` (or :func:`SubElement`)
+        without an attached document is validatable too: it is
+        validated as the root of a copy, the caller's tree untouched.
+        """
         if not isinstance(etree, (Document, _CoreElement)):
             raise TypeError("expected a Document or Element")
         return self._xsd.validate(etree)
@@ -453,7 +475,10 @@ class XMLSchema:
 
     @property
     def error_log(self):
-        """Every failure from the last :meth:`validate` call."""
+        """Every failure from the last :meth:`validate` call, as
+        error entries (``str`` subclasses carrying lxml's log-entry
+        fields: ``message``, ``line``, ``column``, ``level``, plus
+        the engine's ``kind`` / ``component``)."""
         return list(self._xsd.error_log)
 
     def close(self):

@@ -252,17 +252,21 @@ class _ElementMethods:
         _accel.clear_iter_cache(self._document)
 
     def remove(self, child) -> None:
-        """Remove ``child`` from this element's children (lxml's
-        ``.remove()``).
+        """Remove a direct child element (lxml's ``.remove()``).
 
-        The child stays alive, detached (``getparent()`` is None),
-        and can be re-attached. Raises ValueError when ``child`` is
-        not a direct child of this element — lxml's semantics.
+        Raises ``ValueError`` (lxml's message) when ``child`` is not
+        a child of this element — including a grandchild, a foreign
+        document's element, or an already-removed child. The removed
+        element stays usable and detached. Text runs around the
+        child are node-level siblings of this element in this
+        binding's model and stay in place.
         """
         self._check_alive()
         if not isinstance(child, Element):
             raise TypeError("expected an Element")
         child._check_alive()
+        if child._document is not self._document:
+            raise ValueError("Element is not a child of this node.")
         rc = _ffi.lib.leptris_element_remove_child(
             self._cd(), child._cd()
         )
