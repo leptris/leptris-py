@@ -156,8 +156,9 @@ class TestUnqualifiedNs:
     def test_unprefixed_binds_under_default_xmlns(self):
         # the default xmlns puts m ITSELF in urn:def — the root row
         # binds it (exact); the unprefixed <y/> hits the unqualified
-        # row by local name; the prefixed <n:x/> goes to the exact row
-        XML = '<m xmlns="urn:def"><n:x/><y/></m>'
+        # row by local name; the prefixed <n:x/> (a declared prefix
+        # bound elsewhere) matches neither row
+        XML = '<m xmlns="urn:def" xmlns:n="urn:other"><n:x/><y/></m>'
         root = {"form": "exact", "uri": "urn:def"}
         with Document.parse(XML) as doc:
             data = self._plan({"form": "unqualified"}, root)(doc)

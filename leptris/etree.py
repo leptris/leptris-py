@@ -30,7 +30,7 @@ from . import _clark
 from .api import tostring as _tostring
 from .document import Document
 from .element import Element as _CoreElement
-from .error import LeptrisError, ParseError, XSDError
+from .error import LeptrisError, ParseError, XPathEvalError, XSDError
 from .xsd import XSD
 
 __all__ = [
@@ -44,6 +44,7 @@ __all__ = [
     "XMLSchema",
     "XMLSchemaError",
     "XMLSyntaxError",
+    "XPathEvalError",
     "fromstring",
     "iselement",
     "parse",
