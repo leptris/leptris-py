@@ -157,12 +157,21 @@ class TestInstanceValidation:
             '<book><title>t</title><author>a</author></book>'
         ) as doc:
             assert xsd.validate(doc) is True
+        errors = []
         for bad in ('<book><author>a</author></book>',
                     '<book><title>t</title><author>a</author><isbn/></book>'):
             with Document.parse(bad) as doc:
                 assert xsd.validate(doc) is False
+                # read the structured report while the validated doc
+                # is alive: a content-model error's `component` borrows
+                # the instance element's name (dangling once the doc
+                # closes; 32-bit musl segfaults reading it — engine
+                # contract says component is schema-owned). error_log
+                # copies every field into Python strs, so the list
+                # stays valid after the with-block.
+                errors = list(xsd.error_log)
         assert any(
-            "content model" in e for e in xsd.error_log
+            "content model" in e for e in errors
         )
 
     def test_inline_anonymous_attr_participates(self):
