@@ -8,12 +8,19 @@ this module without an adapter of their own:
   hidden document until it is appended to a tree);
 - :meth:`~leptris.Element.append` / :meth:`~leptris.Element.insert`
   move elements between trees (lxml's cross-tree move semantics);
+  :meth:`~leptris.Element.remove` detaches a child, and element
+  equality is identity on the underlying node (``parent[0] == child``);
 - :class:`XMLParser` carries the parse options and :func:`parse` /
-  :func:`fromstring` accept it;
+  :func:`fromstring` accept it; a strict parse rejects an undeclared
+  namespace prefix with :class:`XMLSyntaxError` (lxml parity);
 - :func:`register_namespace` picks the prefixes used when Clark
   names (``"{uri}local"``) are written;
 - :class:`XMLSchema` wraps :class:`leptris.xsd.XSD` with lxml's
-  ``file=`` keyword.
+  ``file=`` keyword; ``validate`` accepts an Element built by
+  :func:`Element` (document-less), and ``error_log`` entries carry
+  ``.message`` (plus ``.line`` / ``.column`` / ``.kind``);
+- :class:`XPathEvalError` is the etree spelling of the binding's
+  :class:`~leptris.XPathError`.
 
 Clark-notation names are accepted by the create path
 (:func:`Element`, :func:`SubElement`, :meth:`.set()`); the namespace
@@ -26,11 +33,11 @@ from __future__ import annotations
 import abc
 import os
 
-from . import _clark
+from . import _clark, _ffi
 from .api import tostring as _tostring
 from .document import Document
 from .element import Element as _CoreElement
-from .error import LeptrisError, ParseError, XSDError
+from .error import LeptrisError, ParseError, XPathError, XSDError
 from .xsd import XSD
 
 __all__ = [
@@ -44,6 +51,8 @@ __all__ = [
     "XMLSchema",
     "XMLSchemaError",
     "XMLSyntaxError",
+    "XPathError",
+    "XPathEvalError",
     "fromstring",
     "iselement",
     "parse",
@@ -53,6 +62,11 @@ __all__ = [
 
 # lxml's etree.XMLSyntaxError is the parse error type
 XMLSyntaxError = ParseError
+
+# lxml's etree.XPathEvalError (an XPathError subclass there): the
+# binding raises XPathError, so the etree spelling aliases it and
+# every XPath failure is catchable under either name.
+XPathEvalError = XPathError
 
 
 class XMLSchemaError(XSDError):
@@ -326,12 +340,64 @@ def _parser_kwargs(parser):
     return parser._parse_kwargs()
 
 
+def _unbound_prefix_error(prefix, local, owner, element):
+    if owner is None:
+        message = f"Namespace prefix {prefix} on {local} is not defined"
+    else:
+        message = (
+            f"Namespace prefix {prefix} for {local} on {owner}"
+            " is not defined"
+        )
+    line = element.sourceline
+    if line:
+        message = f"{message}, line {line}"
+    return XMLSyntaxError(message)
+
+
+def _check_namespace_prefixes(document):
+    """Namespace well-formedness for a strict parse (``XMLParser``
+    ``recover=False`` parity with lxml).
+
+    The engine's strict parse admits an undeclared prefix (the name
+    keeps its prefix and resolves to no namespace URI); lxml raises
+    ``XMLSyntaxError``. Walk the parsed tree once: only an element
+    carrying a prefix, or a prefixed attribute name, can fail."""
+    root = document.getroot()
+    if root is None:
+        return
+    lib = _ffi.lib
+    null = _ffi.ffi.NULL
+    for element in root.iter():
+        prefix = element.prefix
+        if prefix is not None and element.namespace is None:
+            raise _unbound_prefix_error(
+                prefix, element.tag, None, element
+            )
+        for name in element.keys():
+            attr_prefix, colon, local = name.partition(":")
+            if not colon or not attr_prefix:
+                continue
+            resolved = lib.leptris_element_namespace_for_prefix(
+                element._cd(), attr_prefix.encode("utf-8")
+            )
+            if resolved == null:
+                raise _unbound_prefix_error(
+                    attr_prefix, local, element.tag, element
+                )
+
+
 def fromstring(text, parser=None):
     """Parse XML from a str or bytes; returns the root Element.
 
     ``parser`` is an :class:`XMLParser` (or ``None`` for defaults).
+    A strict parse (``recover=False``, the default) raises
+    :class:`XMLSyntaxError` on an undeclared namespace prefix, as
+    lxml does; ``recover=True`` keeps the best-effort tree.
     """
-    document = Document.parse(text, **_parser_kwargs(parser))
+    kwargs = _parser_kwargs(parser)
+    document = Document.parse(text, **kwargs)
+    if not kwargs.get("recover"):
+        _check_namespace_prefixes(document)
     return document.getroot()
 
 
@@ -343,20 +409,26 @@ def parse(source, parser=None, base_url=None):
     ``parser`` is an :class:`XMLParser` carrying the parse options
     (when its options are all default, a path parse keeps the
     file-backed fast path).  ``base_url`` is accepted for lxml API
-    compatibility and ignored.
+    compatibility and ignored.  A strict parse raises
+    :class:`XMLSyntaxError` on an undeclared namespace prefix.
     """
     kwargs = _parser_kwargs(parser)
     if hasattr(source, "read"):
         data = source.read()
         if isinstance(data, str):
             data = data.encode("utf-8")
-        return Document.parse(data, **kwargs)
-    path = os.fspath(source)
-    if not any(kwargs.values()):
-        return Document.parse_file(path)
-    with open(path, "rb") as handle:
-        data = handle.read()
-    return Document.parse(data, **kwargs)
+        document = Document.parse(data, **kwargs)
+    else:
+        path = os.fspath(source)
+        if not any(kwargs.values()):
+            document = Document.parse_file(path)
+        else:
+            with open(path, "rb") as handle:
+                data = handle.read()
+            document = Document.parse(data, **kwargs)
+    if not kwargs.get("recover"):
+        _check_namespace_prefixes(document)
+    return document
 
 
 def tostring(
@@ -433,7 +505,12 @@ class XMLSchema:
             raise XMLSchemaError(str(error)) from error
 
     def validate(self, etree):
-        """Validate a Document or Element against the schema."""
+        """Validate a Document or Element against the schema.
+
+        An Element built by :func:`Element` (or :func:`SubElement`)
+        without an attached document is validatable too: it is
+        validated as the root of a copy, the caller's tree untouched.
+        """
         if not isinstance(etree, (Document, _CoreElement)):
             raise TypeError("expected a Document or Element")
         return self._xsd.validate(etree)
@@ -452,7 +529,10 @@ class XMLSchema:
 
     @property
     def error_log(self):
-        """Every failure from the last :meth:`validate` call."""
+        """Every failure from the last :meth:`validate` call, as
+        error entries (``str`` subclasses carrying lxml's log-entry
+        fields: ``message``, ``line``, ``column``, ``level``, plus
+        the engine's ``kind`` / ``component``)."""
         return list(self._xsd.error_log)
 
     def close(self):

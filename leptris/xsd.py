@@ -17,6 +17,67 @@ from . import _engine, _ffi
 from .error import XSDError
 
 
+class XSDErrorEntry(str):
+    """One XSD validation failure — a ``str`` carrying the engine's
+    message text (string consumers keep working) plus the structured
+    finding fields (libleptris 1.9.382+, ``leptris_xsd_error_report``):
+
+    - ``message``: the same text ``str(entry)`` returns;
+    - ``line`` / ``column``: the instance source position (1-based,
+      0 when unknown);
+    - ``kind``: the engine's stable failure class (``"element-decl"``,
+      ``"attribute-use"``, ``"content-model"``, ``"simpleType-facet"``,
+      ``"type-resolution"``, ``"assertion"``,
+      ``"identity-constraint"``);
+    - ``component``: the declaring schema component's name, or None;
+    - ``level``: always 2 — lxml's ``ErrorLevels.ERROR`` (every
+      validation failure is an error).
+    """
+
+    level = 2
+
+    def __new__(cls, message, *, line=0, column=0, kind=None,
+                component=None):
+        entry = super().__new__(cls, message)
+        entry.message = message
+        entry.line = line
+        entry.column = column
+        entry.kind = kind
+        entry.component = component
+        return entry
+
+    def __repr__(self) -> str:
+        return (
+            f"XSDErrorEntry({str(self)!r}, line={self.line},"
+            f" column={self.column}, kind={self.kind!r})"
+        )
+
+
+def _decode(char):
+    if char == _ffi.ffi.NULL:
+        return None
+    return _ffi.ffi.string(char).decode("utf-8", "replace")
+
+
+def _rooted_copy(element):
+    """A fresh document whose root is a copy of ``element``.
+
+    ``leptris_element_copy`` deep-copies the subtree into the new
+    document (the source element and its tree stay intact), and
+    installing the copy as the root gives the engine's validator the
+    document root it walks."""
+    from .document import Document
+    from .element import _make
+
+    document = Document.create()
+    raw = _ffi.lib.leptris_element_copy(element._cd(), document._cd())
+    if raw == _ffi.ffi.NULL:
+        document.close()
+        raise XSDError("xsd_validate: could not copy the element")
+    document.set_root(_make(raw, document))
+    return document
+
+
 class XSD(_engine.CompiledSource):
     """A compiled XSD schema: declaration model plus lexical
     validation of built-in and user simple types."""
@@ -105,6 +166,12 @@ class XSD(_engine.CompiledSource):
         spellings), text lexical checks for simple-typed elements,
         and child content models.
 
+        An Element riding a rootless document — built by
+        :meth:`Document.create_element` or ``etree.Element(tag)``,
+        never attached — is validated as the root of a COPY of its
+        subtree: the engine's validator walks a document root, and
+        the caller's element (and its document) is left untouched.
+
         Failures accumulate on the schema and enumerate through
         :attr:`error_log` (the next :meth:`validate` replaces them).
 
@@ -113,10 +180,27 @@ class XSD(_engine.CompiledSource):
 
         .. versionadded:: 1.9.321.0
         """
-        document = self._document(document_or_element)
-        rc = _ffi.lib.leptris_xsd_validate(
-            self._handle, document._cd()
+        from .element import Element
+
+        element = (
+            document_or_element
+            if isinstance(document_or_element, Element)
+            else None
         )
+        document = self._document(document_or_element)
+        temporary = None
+        if element is not None and document.root is None:
+            # An unattached element rides a hidden rootless document;
+            # materialize a rooted copy for the engine's document walk.
+            temporary = _rooted_copy(element)
+            document = temporary
+        try:
+            rc = _ffi.lib.leptris_xsd_validate(
+                self._handle, document._cd()
+            )
+        finally:
+            if temporary is not None:
+                temporary.close()
         if rc == -1:
             raise XSDError("xsd_validate: bad arguments")
         return bool(rc)
@@ -124,15 +208,27 @@ class XSD(_engine.CompiledSource):
     @property
     def error_log(self):
         """Every failure from the last :meth:`validate` call (empty
-        for a valid document), as engine-templated strings."""
-        count = _ffi.lib.leptris_xsd_error_count(self._handle)
+        for a valid document), as :class:`XSDErrorEntry` records —
+        ``str`` subclasses carrying the engine message plus
+        ``message`` / ``line`` / ``column`` / ``kind`` /
+        ``component``."""
+        lib, ffi = _ffi.lib, _ffi.ffi
+        records_out = ffi.new("const LeptrisXsdErrorRecord**")
+        count = lib.leptris_xsd_error_report(self._handle, records_out)
         out = []
+        if count == 0 or records_out[0] == ffi.NULL:
+            return out
+        records = records_out[0]
         for i in range(count):
-            char = _ffi.lib.leptris_xsd_error_at(self._handle, i)
+            record = records[i]
             out.append(
-                _ffi.ffi.string(char).decode("utf-8", "replace")
-                if char != _ffi.ffi.NULL
-                else ""
+                XSDErrorEntry(
+                    _decode(record.message) or "",
+                    line=int(record.line),
+                    column=int(record.column),
+                    kind=_decode(record.kind),
+                    component=_decode(record.component),
+                )
             )
         return out
 

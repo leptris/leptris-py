@@ -509,3 +509,332 @@ class TestFastkmlSequence:
         assert root.tag == "kml"
         assert root[0].tag == "Document"
         assert root[0][0].tag == "Placemark"
+
+
+# -- #454: remaining fastkml-backend gaps ----------------------------------
+
+A_SCHEMA = (
+    '<schema xmlns="http://www.w3.org/2001/XMLSchema">'
+    '<element name="a" type="string"/>'
+    "</schema>"
+)
+
+
+class TestValidateDocumentlessElement:
+    """#454 (1): ``schema.validate(etree.Element("a"))`` must accept an
+    element built by the Element factory, not raise ``xsd_validate: bad
+    arguments`` (its hidden document has no root)."""
+
+    def test_validate_bare_element(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        assert schema.validate(etree.Element("a")) is True
+        assert schema.error_log == []
+
+    def test_validate_bare_element_with_text(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        el = etree.Element("a")
+        el.text = "hello"
+        assert schema.validate(el) is True
+
+    def test_validate_bare_element_not_declared(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        assert schema.validate(etree.Element("b")) is False
+        assert schema.error_log
+
+    def test_validate_bare_element_attribute_violation(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        el = etree.Element("a", {"x": "1"})
+        assert schema.validate(el) is False
+        assert any("x" in entry.message for entry in schema.error_log)
+
+    def test_validate_detached_child_element(self):
+        # an unattached child validates as the root of its own copy
+        schema = etree.XMLSchema(A_SCHEMA)
+        parent = etree.Element("wrap")
+        child = etree.SubElement(parent, "a")
+        assert schema.validate(child) is True
+
+    def test_validate_leaves_the_element_intact(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        el = etree.Element("a")
+        assert schema.validate(el) is True
+        assert el.getparent() is None
+        assert el.tag == "a"
+        assert tostring(el) == b"<a/>"
+
+    def test_validate_documentless_namespaced_element(self):
+        schema = etree.XMLSchema(
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"'
+            ' targetNamespace="urn:t" xmlns:t="urn:t"'
+            ' elementFormDefault="qualified">'
+            '<xs:element name="a" type="xs:string"/></xs:schema>'
+        )
+        el = etree.Element("{urn:t}a", nsmap={"t": "urn:t"})
+        assert schema.validate(el) is True
+        assert schema.validate(etree.Element("a")) is False
+
+    def test_assert_valid_documentless_element(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        schema.assertValid(etree.Element("a"))
+        with pytest.raises(etree.DocumentInvalid):
+            schema.assertValid(etree.Element("b"))
+
+    def test_core_xsd_validate_documentless_element(self):
+        from leptris import XSD
+
+        xsd = XSD(A_SCHEMA)
+        doc = Document.create()
+        assert xsd.validate(doc.create_element("a")) is True
+        assert xsd.validate(doc.create_element("b")) is False
+
+
+class TestElementEquality:
+    """#454 (2): element equality/hash is identity on the underlying
+    node (lxml semantics), not wrapper-object identity."""
+
+    def test_reindexed_child_equals_original(self):
+        parent = etree.Element("p")
+        child = etree.SubElement(parent, "c")
+        assert parent[0] == child
+        assert not (parent[0] != child)
+        assert hash(parent[0]) == hash(child)
+
+    def test_parent_wrapper_equals_getparent(self):
+        parent = etree.Element("p")
+        child = etree.SubElement(parent, "c")
+        assert child.getparent() == parent
+        assert hash(child.getparent()) == hash(parent)
+
+    def test_parsed_elements_equal_across_wrappers(self):
+        root = etree.fromstring("<a><b/></a>")
+        assert root[0] == root[0]
+        assert hash(root[0]) == hash(root[0])
+        assert root == root.document.getroot()
+
+    def test_separate_elements_not_equal(self):
+        assert etree.Element("a") != etree.Element("a")
+        one = etree.Element("a")
+        assert one == one
+
+    def test_separate_documents_never_equal(self):
+        one = etree.fromstring("<a/>")
+        two = etree.fromstring("<a/>")
+        assert one != two
+
+    def test_non_element_never_equal(self):
+        el = etree.Element("a")
+        assert el != "a"
+        assert not (el == "a")
+        assert el != None  # noqa: E711
+        assert el != 0
+
+    def test_equal_elements_work_as_dict_and_set_keys(self):
+        parent = etree.Element("p")
+        child = etree.SubElement(parent, "c")
+        assert {parent[0]: "x"}[child] == "x"
+        assert child in [parent[0]]
+        assert len({parent[0], child}) == 1
+
+
+class TestElementRemove:
+    """#454 (3): ``parent.remove(child)`` (lxml semantics)."""
+
+    def test_remove_child(self):
+        parent = etree.Element("p")
+        child = etree.SubElement(parent, "c")
+        etree.SubElement(parent, "d")
+        parent.remove(child)
+        assert [el.tag for el in parent] == ["d"]
+        assert child.getparent() is None
+        assert tostring(parent) == b"<p><d/></p>"
+
+    def test_remove_only_child(self):
+        parent = etree.Element("p")
+        child = etree.SubElement(parent, "c")
+        parent.remove(child)
+        assert len(parent) == 0
+        assert tostring(parent) == b"<p/>"
+
+    def test_remove_keeps_the_removed_element_usable(self):
+        parent = etree.fromstring("<p><c><g/></c></p>")
+        child = parent[0]
+        parent.remove(child)
+        assert tostring(child) == b"<c><g/></c>"
+        assert child[0].tag == "g"
+
+    def test_remove_keeps_surrounding_text(self):
+        parent = etree.fromstring("<p>x<c/>y<d/></p>")
+        child = parent[0]
+        parent.remove(child)
+        assert etree.tostring(parent) == b"<p>xy<d/></p>"
+
+    def test_remove_non_child_raises_value_error(self):
+        parent = etree.Element("p")
+        stranger = etree.Element("s")
+        with pytest.raises(ValueError):
+            parent.remove(stranger)
+        child = etree.SubElement(parent, "c")
+        grandchild = etree.SubElement(child, "g")
+        with pytest.raises(ValueError):
+            parent.remove(grandchild)
+        with pytest.raises(ValueError):
+            parent.remove(parent)
+        parent.remove(child)
+        with pytest.raises(ValueError):
+            parent.remove(child)
+
+    def test_remove_foreign_document_child_raises(self):
+        parent = etree.Element("p")
+        etree.SubElement(parent, "c")
+        other = etree.fromstring("<q><c/></q>")
+        with pytest.raises(ValueError):
+            parent.remove(other[0])
+
+    def test_remove_type_check(self):
+        parent = etree.Element("p")
+        with pytest.raises(TypeError):
+            parent.remove("c")
+        with pytest.raises(TypeError):
+            parent.remove(None)
+
+
+class TestXPathEvalError:
+    """#454 (4): lxml's ``etree.XPathEvalError`` alias."""
+
+    def test_exported(self):
+        from leptris import XPathError
+
+        assert etree.XPathEvalError is XPathError
+        assert etree.XPathError is XPathError
+        assert "XPathEvalError" in etree.__all__
+
+    def test_xpath_failure_raises_it(self):
+        with pytest.raises(etree.XPathEvalError):
+            etree.Element("a").xpath("///")
+
+    def test_parsed_element_xpath_failure_raises_it(self):
+        root = etree.fromstring("<a><b/></a>")
+        with pytest.raises(etree.XPathEvalError):
+            root.xpath("!!!")
+        assert root.xpath("count(//b)") == 1.0
+
+
+class TestXMLSchemaErrorLog:
+    """#454 (5): error_log entries carry ``.message`` (and the
+    structured fields) like lxml's log entries, while staying str."""
+
+    def test_entry_message(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        assert schema.validate(etree.fromstring("<b/>")) is False
+        (entry,) = schema.error_log
+        assert entry.message
+        assert "b" in entry.message
+        assert str(entry) == entry.message
+        assert isinstance(entry, str)
+
+    def test_entry_structured_fields(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        assert schema.validate(etree.fromstring("<b/>")) is False
+        (entry,) = schema.error_log
+        assert entry.line == 1
+        assert isinstance(entry.column, int)
+        assert entry.kind
+        assert entry.level == 2
+
+    def test_entries_iterate_and_repr(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        assert schema.validate(etree.fromstring("<b/>")) is False
+        entries = list(schema.error_log)
+        assert entries
+        assert all(e.message for e in entries)
+        assert all("b" in e for e in entries)
+
+    def test_error_log_empty_on_valid(self):
+        schema = etree.XMLSchema(A_SCHEMA)
+        assert schema.validate(etree.Element("a")) is True
+        assert schema.error_log == []
+
+    def test_core_xsd_entries_carry_message(self):
+        from leptris import XSD
+
+        xsd = XSD(A_SCHEMA)
+        with Document.parse("<b/>") as doc:
+            assert xsd.validate(doc) is False
+        (entry,) = xsd.error_log
+        assert isinstance(entry, str)
+        assert entry.message == str(entry)
+        assert entry.line == 1
+
+
+class TestUnboundPrefixes:
+    """#454 (6): strict parses reject an undeclared namespace prefix
+    (lxml raises XMLSyntaxError; recover=True keeps the tree)."""
+
+    def test_strict_rejects_undeclared_element_prefix(self):
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.fromstring(
+                b"<a><x:b/></a>", etree.XMLParser(recover=False)
+            )
+
+    def test_default_parser_rejects_undeclared_prefix(self):
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.fromstring("<a><x:b/></a>")
+
+    def test_strict_rejects_undeclared_attribute_prefix(self):
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.fromstring(b'<a x:y="1"/>')
+
+    def test_error_names_the_prefix_and_element(self):
+        with pytest.raises(ParseError, match="Namespace prefix x on b"):
+            etree.fromstring(b"<a><x:b/></a>")
+        with pytest.raises(ParseError, match="Namespace prefix x for y"):
+            etree.fromstring(b'<a x:y="1"/>')
+
+    def test_declared_prefixes_accepted(self):
+        root = etree.fromstring(
+            b'<a xmlns:x="urn:x"><x:b x:y="1"/></a>'
+        )
+        assert root[0].tag == "{urn:x}b"
+        assert root[0].get("{urn:x}y") == "1"
+
+    def test_default_namespace_prefixed_element_accepted(self):
+        root = etree.fromstring(b'<a xmlns="urn:d"><b/></a>')
+        assert root.tag == "{urn:d}a"
+        assert root[0].tag == "{urn:d}b"
+
+    def test_xml_prefix_is_prebound(self):
+        root = etree.fromstring(b'<a xml:lang="en"/>')
+        assert (
+            root.get("{http://www.w3.org/XML/1998/namespace}lang")
+            == "en"
+        )
+
+    def test_recover_mode_keeps_undeclared_prefix(self):
+        root = etree.fromstring(
+            b"<a><x:b/></a>", parser=etree.XMLParser(recover=True)
+        )
+        assert root.tag == "a"
+        assert root[0].prefix == "x"
+
+    def test_parse_file_strict_rejects_undeclared_prefix(self, tmp_path):
+        path = tmp_path / "bad.xml"
+        path.write_text("<a><x:b/></a>", encoding="utf-8")
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.parse(path)
+
+    def test_parse_filelike_strict_rejects_undeclared_prefix(self):
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.parse(io.BytesIO(b"<a><x:b/></a>"))
+
+    def test_parse_file_recover_keeps_undeclared_prefix(self, tmp_path):
+        path = tmp_path / "bad.xml"
+        path.write_text("<a><x:b/></a>", encoding="utf-8")
+        tree = etree.parse(
+            path, parser=etree.XMLParser(recover=True)
+        )
+        assert tree.getroot()[0].prefix == "x"
+
+    def test_core_document_parse_unchanged(self):
+        # the lenient core parse keeps the prefixed name as before
+        doc = Document.parse("<a><x:b/></a>")
+        assert doc.getroot()[0].prefix == "x"

@@ -251,6 +251,29 @@ class _ElementMethods:
             raise LeptrisError(f"insert failed (status {rc})")
         _accel.clear_iter_cache(self._document)
 
+    def remove(self, child) -> None:
+        """Remove a direct child element (lxml's ``.remove()``).
+
+        Raises ``ValueError`` (lxml's message) when ``child`` is not
+        a child of this element — including a grandchild, a foreign
+        document's element, or an already-removed child. The removed
+        element stays usable and detached. Text runs around the
+        child are node-level siblings of this element in this
+        binding's model and stay in place.
+        """
+        self._check_alive()
+        if not isinstance(child, Element):
+            raise TypeError("expected an Element")
+        child._check_alive()
+        if child._document is not self._document:
+            raise ValueError("Element is not a child of this node.")
+        rc = _ffi.lib.leptris_element_remove_child(
+            self._cd(), child._cd()
+        )
+        if rc != 0:
+            raise ValueError("Element is not a child of this node.")
+        _accel.clear_iter_cache(self._document)
+
     def set(self, name, value) -> None:
         """Set an attribute (lxml's ``.set()``; libleptris 1.9.216+).
 
@@ -485,6 +508,22 @@ class _ElementMethods:
 
     def __repr__(self) -> str:
         return f"<Element {self.tag!r} at {id(self):#x}>"
+
+    def __eq__(self, other):
+        """Identity on the underlying node (lxml semantics): two
+        wrappers of the same element — e.g. ``child`` and the
+        ``parent[0]`` that re-derives it — are equal, elements of
+        separate documents never are."""
+        if not isinstance(other, Element):
+            return NotImplemented
+        return (
+            self._raw == other._raw
+            and self._document is other._document
+        )
+
+    def __hash__(self) -> int:
+        """Consistent with :meth:`__eq__`: equal elements hash equal."""
+        return hash((id(self._document), self._raw))
 
 
 from . import _leptrisaccel as _accel
