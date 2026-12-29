@@ -662,6 +662,12 @@ _BIND_NAMES = (
     "leptris_iterparse_new_ex_flags",
     "leptris_iterparse_free",
     "leptris_attribute_namespace_uri",
+    "leptris_element_remove_child",
+    "leptris_element_insert_before",
+    "leptris_element_insert_after",
+    "leptris_text_node_create",
+    "leptris_text_node_set_content",
+    "leptris_cdata_node_set_content",
 )
 _accel.bind(
     [

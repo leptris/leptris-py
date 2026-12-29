@@ -32,6 +32,10 @@
 
 #define ACCEL_RAW_INVALID ((void *)-1)
 
+/* libleptris node-type values consumed by the text/tail setters. */
+#define NODE_KIND_TEXT 1
+#define NODE_KIND_CDATA 3
+
 typedef struct AccelElement AccelElement;
 typedef struct {
     AccelElement *first;
@@ -174,9 +178,18 @@ static struct {
     void (*iterparse_free)(void *);
     /* strict-parse namespace-prefix check (leptris-py#454) */
     const char *(*attribute_namespace_uri)(void *);
+    /* Element.text/tail setters (leptris-py#461): remove text/CDATA
+     * runs (element_remove_child takes any child node kind, #216)
+     * and splice fresh text nodes (text_node_create + insert_*) */
+    int (*element_remove_child)(void *, void *);
+    int (*element_insert_before)(void *, void *);
+    int (*element_insert_after)(void *, void *);
+    void *(*text_node_create)(void *, const char *);
+    int (*text_node_set_content)(void *, const char *);
+    int (*cdata_node_set_content)(void *, const char *);
 } Fns;
 
-#define FN_COUNT 83
+#define FN_COUNT 89
 
 static int bound = 0;
 static PyObject *LeptrisErrorType = NULL;
@@ -297,22 +310,168 @@ registry_of(PyObject *document)
 /* ---- field getsets -------------------------------------------------- */
 
 static int
+is_text_run_type(int type)
+{
+    return type == NODE_KIND_TEXT || type == NODE_KIND_CDATA;
+}
+
+/* Raw LeptrisDocument for mutations that mint nodes (the text setter
+ * creates fresh text nodes). The owning Document exposes its handle
+ * as the _raw_addr slot; a wrapper with no owning document answers
+ * NULL. */
+static void *
+document_raw_for(AccelElement *self)
+{
+    if (self->document == NULL || self->document == Py_None)
+        return NULL;
+    PyObject *addr = PyObject_GetAttrString(self->document, "_raw_addr");
+    if (addr == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    if (!PyLong_Check(addr)) {
+        Py_DECREF(addr);
+        return NULL;
+    }
+    void *raw = PyLong_AsVoidPtr(addr);
+    Py_DECREF(addr);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        return NULL;
+    }
+    return raw;
+}
+
+/* Remove the adjacent text(1)/CDATA(3) run starting at first (nodes
+ * owned by parent). Advances past the run; non-text nodes stop it. */
+static int
+remove_text_run(void *parent, void *first)
+{
+    void *node = first;
+    while (node != NULL) {
+        if (!is_text_run_type(Fns.node_get_type(node)))
+            break;
+        void *next = Fns.node_next_sibling(node);
+        /* #216: element_remove_child takes any child node kind. */
+        if (Fns.element_remove_child(parent, node) != 0) {
+            PyErr_SetString(LeptrisErrorType, "remove text node failed");
+            return -1;
+        }
+        node = next;
+    }
+    return 0;
+}
+
+/* Mint a text node in self's document; NULL with LeptrisError set on
+ * failure. The document pool owns the node. */
+static void *
+new_text_node_for(AccelElement *self, const char *text)
+{
+    void *doc = document_raw_for(self);
+    if (doc == NULL) {
+        PyErr_SetString(LeptrisErrorType, "element has no owning document");
+        return NULL;
+    }
+    void *node = Fns.text_node_create(doc, text);
+    if (node == NULL)
+        PyErr_SetString(LeptrisErrorType, "text_node_create failed");
+    return node;
+}
+
+/* Replace a text/CDATA leaf's content in place. */
+static int
+set_leaf_text_content(void *node, int type, const char *text)
+{
+    int rc = (type == NODE_KIND_CDATA)
+        ? Fns.cdata_node_set_content(node, text)
+        : Fns.text_node_set_content(node, text);
+    if (rc != 0) {
+        PyErr_SetString(LeptrisErrorType, "set text node content failed");
+        return -1;
+    }
+    return 0;
+}
+
+/* Parentless tail run: no parent element owns the chain, so the
+ * nodes cannot be detached through the mutation API — put text in
+ * the first node and blank the rest (the getter merges the run). */
+static int
+set_tail_run_in_place(void *node, const char *text)
+{
+    if (set_leaf_text_content(node, Fns.node_get_type(node), text) < 0)
+        return -1;
+    for (void *next = Fns.node_next_sibling(node); next != NULL;
+         next = Fns.node_next_sibling(next)) {
+        int type = Fns.node_get_type(next);
+        if (!is_text_run_type(type))
+            break;
+        if (set_leaf_text_content(next, type, "") < 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* ElementTree/lxml text=None: drop the leading text/CDATA run, keep
+ * every child node. */
+static int
+elem_clear_text(AccelElement *self)
+{
+    void *first = Fns.node_first_child(Fns.element_as_node(self->raw));
+    if (first == NULL)
+        return 0;
+    return remove_text_run(self->raw, first);
+}
+
+static int
 elem_set_text(AccelElement *self, PyObject *value, void *closure)
 {
     if (check_poisoned(self) < 0)
         return -1;
-    if (value == NULL) {
-        PyErr_SetString(PyExc_NotImplementedError, "deleting text");
+    if (value == NULL || value == Py_None)
+        return elem_clear_text(self);
+    if (!bound || self->raw == NULL) {
+        PyErr_SetString(LeptrisErrorType, "element is not bound");
         return -1;
     }
     PyObject *encoded = PyUnicode_AsUTF8String(value);
     if (encoded == NULL)
         return -1;
     const char *text = PyBytes_AsString(encoded);
-    int rc = Fns.element_set_text(self->raw, text);
+    if (text == NULL) {
+        Py_DECREF(encoded);
+        return -1;
+    }
+    /* ElementTree/lxml text=str: replace only the leading text/CDATA
+       run — child nodes stay. The engine's element_set_text (pugixml
+       semantics) removes ALL children, so it is used only when there
+       is nothing but a leading text run to replace. */
+    void *node = Fns.node_first_child(Fns.element_as_node(self->raw));
+    while (node != NULL && is_text_run_type(Fns.node_get_type(node)))
+        node = Fns.node_next_sibling(node);
+    if (node == NULL) {
+        int rc = Fns.element_set_text(self->raw, text);
+        Py_DECREF(encoded);
+        if (rc != 0) {
+            PyErr_SetString(LeptrisErrorType, "set_text failed");
+            return -1;
+        }
+        return 0;
+    }
+    if (remove_text_run(
+            self->raw, Fns.node_first_child(Fns.element_as_node(self->raw)))
+        < 0) {
+        Py_DECREF(encoded);
+        return -1;
+    }
+    void *text_node = new_text_node_for(self, text);
+    if (text_node == NULL) {
+        Py_DECREF(encoded);
+        return -1;
+    }
+    int rc = Fns.element_insert_before(node, text_node);
     Py_DECREF(encoded);
     if (rc != 0) {
-        PyErr_SetString(LeptrisErrorType, "set_text failed");
+        PyErr_SetString(LeptrisErrorType, "insert text node failed");
         return -1;
     }
     return 0;
@@ -716,9 +875,69 @@ elem_get_tail(AccelElement *self, void *closure)
         Py_RETURN_NONE;
     void *node = Fns.node_next_sibling(Fns.element_as_node(self->raw));
     int type = (node != NULL) ? Fns.node_get_type(node) : 0;
-    if (type != 1 && type != 3)
+    if (type != NODE_KIND_TEXT && type != NODE_KIND_CDATA)
         Py_RETURN_NONE;
-    return text_run_after(self, node);
+    PyObject *tail = text_run_after(self, node);
+    if (tail != NULL && PyUnicode_GetLength(tail) == 0 &&
+        Fns.element_parent(self->raw) == NULL) {
+        /* A parentless element (document root / factory element) has
+           no parent owning the sibling chain, so tail=None can only
+           blank the run in place (no remove API); an empty run reads
+           as None so the clear round-trips. */
+        Py_DECREF(tail);
+        Py_RETURN_NONE;
+    }
+    return tail;
+}
+
+static int
+elem_set_tail(AccelElement *self, PyObject *value, void *closure)
+{
+    if (check_poisoned(self) < 0)
+        return -1;
+    if (!bound || self->raw == NULL) {
+        PyErr_SetString(LeptrisErrorType, "element is not bound");
+        return -1;
+    }
+    void *node = Fns.node_next_sibling(Fns.element_as_node(self->raw));
+    void *parent = Fns.element_parent(self->raw);
+    if (value == NULL || value == Py_None) {
+        if (parent != NULL)
+            return remove_text_run(parent, node);
+        /* Parentless (see elem_get_tail). */
+        if (node == NULL || !is_text_run_type(Fns.node_get_type(node)))
+            return 0;
+        return set_tail_run_in_place(node, "");
+    }
+    PyObject *encoded = PyUnicode_AsUTF8String(value);
+    if (encoded == NULL)
+        return -1;
+    const char *text = PyBytes_AsString(encoded);
+    if (text == NULL) {
+        Py_DECREF(encoded);
+        return -1;
+    }
+    if (parent != NULL && remove_text_run(parent, node) < 0) {
+        Py_DECREF(encoded);
+        return -1;
+    }
+    if (parent == NULL && node != NULL &&
+        is_text_run_type(Fns.node_get_type(node))) {
+        Py_DECREF(encoded);
+        return set_tail_run_in_place(node, text);
+    }
+    void *text_node = new_text_node_for(self, text);
+    if (text_node == NULL) {
+        Py_DECREF(encoded);
+        return -1;
+    }
+    int rc = Fns.element_insert_after(self->raw, text_node);
+    Py_DECREF(encoded);
+    if (rc != 0) {
+        PyErr_SetString(LeptrisErrorType, "insert tail node failed");
+        return -1;
+    }
+    return 0;
 }
 
 static PyObject *
@@ -761,9 +980,10 @@ static PyGetSetDef element_getsets[] = {
      "Owning Document.", NULL},
     {"tag", (getter)elem_get_tag, NULL, "Element name (Clark notation).", NULL},
     {"text", (getter)elem_get_text, (setter)elem_set_text,
-     "First-run text content (settable; libleptris 1.9.216+).", NULL},
+     "First-run text content (settable; None clears it).", NULL},
     {"attrib", (getter)elem_get_attrib, NULL, "Attributes as a dict.", NULL},
-    {"tail", (getter)elem_get_tail, NULL, "Trailing text run.", NULL},
+    {"tail", (getter)elem_get_tail, (setter)elem_set_tail,
+     "Trailing text run (settable; None clears it).", NULL},
     {"namespace", (getter)elem_get_namespace, NULL, "Namespace URI.", NULL},
     {"prefix", (getter)elem_get_prefix, NULL, "Namespace prefix.", NULL},
     {"sourceline", (getter)elem_get_sourceline, NULL, "Source line.", NULL},
@@ -1287,6 +1507,12 @@ accel_bind(PyObject *module, PyObject *args)
     (void **)&Fns.iterparse_new_ex_flags,
     (void **)&Fns.iterparse_free,
     (void **)&Fns.attribute_namespace_uri,
+    (void **)&Fns.element_remove_child,
+    (void **)&Fns.element_insert_before,
+    (void **)&Fns.element_insert_after,
+    (void **)&Fns.text_node_create,
+    (void **)&Fns.text_node_set_content,
+    (void **)&Fns.cdata_node_set_content,
     };
     for (Py_ssize_t i = 0; i < FN_COUNT; i++) {
         PyObject *item = PyList_Check(fast)
