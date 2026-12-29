@@ -15,7 +15,7 @@ import re
 from typing import Dict, Optional, Tuple
 
 from . import _ffi
-from .error import XPathError
+from .error import XPathError, XPathEvalError
 
 _CLARK = re.compile(r"\{([^}]*)\}")
 
@@ -174,7 +174,7 @@ class _XPathEngine:
                     if message != ffi.NULL
                     else f"status {int(status[0])}"
                 )
-                raise XPathError(
+                raise XPathEvalError(
                     f"XPath {version} evaluation failed: {detail}"
                 )
             try:
@@ -244,7 +244,7 @@ class _XPathEngine:
                     if message != ffi.NULL
                     else expression
                 )
-                raise XPathError(f"XPath evaluation failed: {detail}")
+                raise XPathEvalError(f"XPath evaluation failed: {detail}")
 
             return _XPathEngine._convert(document, result)
         finally:
@@ -359,7 +359,9 @@ class XPath:
                 self._compiled, document._cd(), context
             )
         if result == _ffi.ffi.NULL:
-            raise XPathError(f"XPath evaluation failed: {self._expression!r}")
+            raise XPathEvalError(
+                f"XPath evaluation failed: {self._expression!r}"
+            )
         return _XPathEngine._convert(document, result)
 
     def __del__(self):

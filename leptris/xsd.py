@@ -17,6 +17,33 @@ from . import _engine, _ffi
 from .error import XSDError
 
 
+class XSDErrorEntry(str):
+    """One XSD validation failure.
+
+    A ``str`` subclass whose text is the engine's message (so code
+    that treated ``error_log`` entries as strings keeps working)
+    with lxml's ``_LogEntry`` attributes exposed: ``message``,
+    ``line``, ``column``, ``level`` and ``type`` (the engine's
+    failure class, e.g. ``"attribute-use"``).
+    """
+
+    def __new__(cls, message, *, line=0, column=0, kind=None):
+        self = super().__new__(cls, message)
+        self.message = message
+        self.line = line
+        self.column = column
+        self.level = 2  # lxml's ERROR level
+        self.type = kind
+        self.kind = kind
+        return self
+
+    def __repr__(self):
+        return (
+            f"XSDErrorEntry(message={self.message!r}, line={self.line},"
+            f" column={self.column}, kind={self.kind!r})"
+        )
+
+
 class XSD(_engine.CompiledSource):
     """A compiled XSD schema: declaration model plus lexical
     validation of built-in and user simple types."""
@@ -99,7 +126,9 @@ class XSD(_engine.CompiledSource):
         return obj
 
     def validate(self, document_or_element) -> bool:
-        """Validate a Document (or an Element via its document)
+        """Validate a Document — or an Element as the validation root
+        (lxml's ``schema.validate(element)``; the element's subtree is
+        validated in place, its document and position untouched) —
         against the schema: element declarations by name, attribute
         rows (required use + typed values, lenient qualified
         spellings), text lexical checks for simple-typed elements,
@@ -112,8 +141,24 @@ class XSD(_engine.CompiledSource):
         boundary closed in libleptris 1.9.331).
 
         .. versionadded:: 1.9.321.0
+        .. versionchanged:: 1.10.22.0
+           an Element target is validated as the validation root.
         """
+        from .element import Element
+
+        if isinstance(document_or_element, Element):
+            element = document_or_element
+            document = element.document
+            if document is None or document.closed:
+                raise XSDError("operation on a closed document")
+            root = document.root
+            if root is not None and root == element:
+                return self._validate_document(document)
+            return self._validate_element(element)
         document = self._document(document_or_element)
+        return self._validate_document(document)
+
+    def _validate_document(self, document) -> bool:
         rc = _ffi.lib.leptris_xsd_validate(
             self._handle, document._cd()
         )
@@ -121,18 +166,61 @@ class XSD(_engine.CompiledSource):
             raise XSDError("xsd_validate: bad arguments")
         return bool(rc)
 
+    def _validate_element(self, element) -> bool:
+        """Validate an Element subtree as the validation root: copy
+        the subtree into a scratch document (``leptris_element_copy``
+        keeps its namespace/name/attributes) and validate that
+        document's root."""
+        from .document import Document
+
+        scratch = Document.create()
+        try:
+            raw = _ffi.lib.leptris_element_copy(
+                element._cd(), scratch._cd()
+            )
+            if raw == _ffi.ffi.NULL:
+                raise XSDError("element copy failed")
+            installed = _ffi.ffi.new("LeptrisElement*")
+            rc = _ffi.lib.leptris_document_set_root_ex(
+                scratch._cd(), raw, installed
+            )
+            if rc != 0:
+                raise XSDError(
+                    f"element copy attach failed (status {rc})"
+                )
+            return self._validate_document(scratch)
+        finally:
+            scratch.close()
+
     @property
     def error_log(self):
         """Every failure from the last :meth:`validate` call (empty
-        for a valid document), as engine-templated strings."""
-        count = _ffi.lib.leptris_xsd_error_count(self._handle)
+        for a valid document), as :class:`XSDErrorEntry` records —
+        str-compatible messages with lxml's ``message`` / ``line`` /
+        ``column`` / ``level`` / ``type`` attributes."""
+        lib, ffi = _ffi.lib, _ffi.ffi
+        records = ffi.new("LeptrisXsdErrorRecord**")
+        count = lib.leptris_xsd_error_report(self._handle, records)
         out = []
-        for i in range(count):
-            char = _ffi.lib.leptris_xsd_error_at(self._handle, i)
-            out.append(
-                _ffi.ffi.string(char).decode("utf-8", "replace")
-                if char != _ffi.ffi.NULL
+        for index in range(count):
+            record = records[0][index]
+            message = (
+                ffi.string(record.message).decode("utf-8", "replace")
+                if record.message != ffi.NULL
                 else ""
+            )
+            kind = (
+                ffi.string(record.kind).decode("utf-8", "replace")
+                if record.kind != ffi.NULL
+                else None
+            )
+            out.append(
+                XSDErrorEntry(
+                    message,
+                    line=int(record.line),
+                    column=int(record.column),
+                    kind=kind,
+                )
             )
         return out
 

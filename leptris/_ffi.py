@@ -78,6 +78,15 @@ ffi.cdef(
     int leptris_xsd_validate(LeptrisXsdSchema schema, LeptrisDocument doc);
     size_t leptris_xsd_error_count(LeptrisXsdSchema schema);
     const char* leptris_xsd_error_at(LeptrisXsdSchema schema, size_t i);
+    /* structured validation report (#1841): one call, whole list */
+    typedef struct {
+        const char* kind;
+        const char* component;
+        unsigned int line;
+        unsigned int column;
+        const char* message;
+    } LeptrisXsdErrorRecord;
+    size_t leptris_xsd_error_report(LeptrisXsdSchema schema, const LeptrisXsdErrorRecord** out);
     LeptrisDocument leptris_xslt_apply(LeptrisXslt xslt, LeptrisDocument doc);
     /* top-level params at apply time (#1478 follow-up, 1.9.287+):
      * values in `pairs` are XPATH EXPRESSIONS; string_params values
@@ -674,9 +683,12 @@ ffi.cdef(
         LeptrisDocument doc, const char* name, const char** attr_names,
         const char** attr_values, size_t attr_count);
     LeptrisElement leptris_element_create_child(LeptrisElement parent, const char* name);
+    /* deep copy a subtree into a destination document (detached) */
+    LeptrisElement leptris_element_copy(LeptrisElement src, LeptrisDocument dest_doc);
     LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement child);
     LeptrisStatus leptris_element_insert_before(LeptrisElement sibling, LeptrisElement new_node);
     LeptrisStatus leptris_element_insert_after(LeptrisElement sibling, LeptrisElement new_node);
+    LeptrisStatus leptris_element_remove_child(LeptrisElement parent, LeptrisElement child);
     LeptrisStatus leptris_element_set_text(LeptrisElement elem, const char* text);
     LeptrisStatus leptris_element_set_attribute(LeptrisElement elem,
                                                 const char* name, const char* value);

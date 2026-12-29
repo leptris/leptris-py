@@ -509,3 +509,123 @@ class TestFastkmlSequence:
         assert root.tag == "kml"
         assert root[0].tag == "Document"
         assert root[0][0].tag == "Placemark"
+
+
+SIMPLE_XSD = (
+    '<schema xmlns="http://www.w3.org/2001/XMLSchema">'
+    '<element name="a" type="string"/></schema>'
+)
+
+
+class TestIssue454Gaps:
+    """The remaining lxml gaps reported in leptris-py#454 (the
+    fastkml backend test: schema.validate(Element), element
+    equality/remove, XPathEvalError, structured error_log entries,
+    strict undeclared-prefix rejection)."""
+
+    @pytest.fixture
+    def schema(self, tmp_path):
+        path = tmp_path / "s.xsd"
+        path.write_text(SIMPLE_XSD, encoding="utf-8")
+        return etree.XMLSchema(file=path)
+
+    def test_validate_element_object(self, schema):
+        # the issue's first snippet: validating an Element, not just
+        # fromstring, must work like lxml
+        assert schema.validate(etree.Element("a")) is True
+        assert schema.validate(etree.fromstring(b"<a/>")) is True
+        assert schema.validate(etree.Element("b")) is False
+
+    def test_validate_child_element_as_root(self, schema):
+        # lxml validates the element's subtree, not its document
+        root = etree.fromstring(b"<p><a/><b/></p>")
+        assert schema.validate(root[0]) is True
+        assert schema.validate(root[1]) is False
+
+    def test_element_equality_and_hash(self):
+        parent = etree.Element("p")
+        child = etree.SubElement(parent, "c")
+        assert parent[0] == child
+        assert not (parent[0] != child)
+        assert hash(parent[0]) == hash(child)
+        assert child == child
+        assert child != None  # noqa: E711 — lxml comparison shape
+        assert child != "c"
+        # distinct parses are distinct nodes, never equal
+        assert etree.fromstring(b"<a/>") != etree.fromstring(b"<a/>")
+
+    def test_remove_child(self):
+        parent = etree.Element("p")
+        child = etree.SubElement(parent, "c")
+        parent.remove(child)
+        assert len(parent) == 0
+        assert list(parent) == []
+        assert child.getparent() is None
+        assert etree.tostring(parent) == b"<p/>"
+        assert etree.tostring(child) == b"<c/>"
+        # the detached child can be re-attached
+        parent.append(child)
+        assert parent[0] == child
+        assert etree.tostring(parent) == b"<p><c/></p>"
+
+    def test_remove_non_child_raises_value_error(self):
+        parent = etree.Element("p")
+        child = etree.SubElement(parent, "c")
+        parent.remove(child)
+        with pytest.raises(ValueError):
+            parent.remove(child)
+        with pytest.raises(ValueError):
+            parent.remove(etree.Element("x"))
+
+    def test_xpath_eval_error_is_exposed_and_raised(self):
+        from leptris.error import XPathError
+
+        assert issubclass(etree.XPathEvalError, XPathError)
+        with pytest.raises(etree.XPathEvalError):
+            etree.fromstring(b"<a/>").xpath("///")
+        with pytest.raises(etree.XPathEvalError):
+            etree.fromstring(b"<a/>").xpath("a[")
+
+    def test_error_log_entries_carry_lxml_attributes(self, schema):
+        assert schema.validate(etree.fromstring(b"<b/>")) is False
+        entry = list(schema.error_log)[0]
+        # str-compatible message (existing tests) plus lxml's fields
+        assert isinstance(entry, str)
+        assert entry.message
+        assert entry.message == str(entry)
+        assert entry.line == 1
+        assert entry.column >= 0
+        assert entry.level == 2
+        assert entry.type
+        assert entry.kind == entry.type
+
+    def test_strict_parse_rejects_undeclared_prefix(self):
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.fromstring(
+                b"<a><x:b/></a>", etree.XMLParser(recover=False)
+            )
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.fromstring(b"<a><x:b/></a>")
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.fromstring(b'<a x:y="1"/>')
+
+    def test_strict_parse_file_rejects_undeclared_prefix(self, tmp_path):
+        path = tmp_path / "doc.xml"
+        path.write_bytes(b"<a><x:b/></a>")
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.parse(path)
+
+    def test_recover_accepts_undeclared_prefix(self):
+        root = etree.fromstring(
+            b"<a><x:b/></a>", etree.XMLParser(recover=True)
+        )
+        assert root.tag == "a"
+        assert root[0].prefix == "x"
+
+    def test_declared_and_xml_prefixes_still_parse(self):
+        root = etree.fromstring(
+            b'<a xmlns:x="urn:x" xml:lang="en"><x:b x:y="1"/></a>'
+        )
+        assert root[0].tag == "{urn:x}b"
+        assert root[0].get("x:y") == "1"
+        assert root[0].get("{urn:x}y") == "1"

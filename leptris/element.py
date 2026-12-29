@@ -251,6 +251,25 @@ class _ElementMethods:
             raise LeptrisError(f"insert failed (status {rc})")
         _accel.clear_iter_cache(self._document)
 
+    def remove(self, child) -> None:
+        """Remove ``child`` from this element's children (lxml's
+        ``.remove()``).
+
+        The child stays alive, detached (``getparent()`` is None),
+        and can be re-attached. Raises ValueError when ``child`` is
+        not a direct child of this element — lxml's semantics.
+        """
+        self._check_alive()
+        if not isinstance(child, Element):
+            raise TypeError("expected an Element")
+        child._check_alive()
+        rc = _ffi.lib.leptris_element_remove_child(
+            self._cd(), child._cd()
+        )
+        if rc != 0:
+            raise ValueError("Element is not a child of this node.")
+        _accel.clear_iter_cache(self._document)
+
     def set(self, name, value) -> None:
         """Set an attribute (lxml's ``.set()``; libleptris 1.9.216+).
 
@@ -486,6 +505,27 @@ class _ElementMethods:
     def __repr__(self) -> str:
         return f"<Element {self.tag!r} at {id(self):#x}>"
 
+    def __eq__(self, other):
+        """lxml element identity: two wrappers are equal when they
+        denote the same node of the same document (an element equals
+        itself; two parses never compare equal)."""
+        if self is other:
+            return True
+        if not isinstance(other, Element):
+            return NotImplemented
+        document = self._document
+        if document is None or document is not other._document:
+            return False
+        if document.closed:
+            return False
+        return self._raw == other._raw
+
+    def __hash__(self):
+        document = self._document
+        if document is None or document.closed:
+            return object.__hash__(self)
+        return hash((self._raw, id(document)))
+
 
 from . import _leptrisaccel as _accel
 from .xpath import _c_evaluate, expand_clark_names
@@ -617,6 +657,7 @@ _BIND_NAMES = (
     "leptris_element_attributes_snapshot",
     "leptris_iterparse_new_ex_flags",
     "leptris_iterparse_free",
+    "leptris_attribute_namespace_uri",
 )
 _accel.bind(
     [

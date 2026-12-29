@@ -17,6 +17,10 @@ class XPathError(LeptrisError):
     """XPath evaluation failed."""
 
 
+class XPathEvalError(XPathError):
+    """XPath evaluation failed (lxml's etree.XPathEvalError)."""
+
+
 class XSLTError(LeptrisError):
     """XSLT compilation or transformation failed
     (lxml's etree.XSLTError equivalent)."""

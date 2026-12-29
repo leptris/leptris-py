@@ -137,7 +137,7 @@ engine — the matrix below is **measured against libleptris 1.9.32**
 | XPath 2.0 | **grammar complete** | ✓ quantified (`some`/`every`), set algebra (`union`/`intersect`/`except`), node comparisons (`is`, `<<`, `>>`), `()`, `ends-with`, `deep-equal`, value comparisons, `cast`/`castable`/`treat`/`instance of`, function items + HOFs (1.9.73+) · function slices by group (sequences, regex, `math:`, strings/QNames/URIs, dates, `xs:` constructors); remaining: `format-date`/`format-time`, JSON, `map:`/`array:` constructors · `format-number` works in plain XPath since 1.9.80 |
 | XPath 3.1 | lane 0 | ✓ `let`, simple map `!`, arrow `=>`, string concat `\|\|` — through both `XPath()` and XSLT · ✗ function items, inline functions, maps, arrays, string constructors |
 | DTD | **validation** | `leptris.DTD(text)` / `.from_file(path)` / `.from_document(doc)` (the DOCTYPE internal subset, doc-owned) — compile once, `.validate(doc)` → bool with `.error_log` (message/element/line/column); `.parse_external_subset(text)` merges external declarations (first-decl-wins), `.set_pe_loader(fn)` resolves external parameter entities with application-owned I/O — libleptris 1.9.202+ |
-| XSD (W3C XML Schema) | **tier 1** | `leptris.XSD(text)` — schema compilation + lexical validation: `valid_builtin("xs:integer", "42")` and `valid(type_name, lexical)` over user simpleTypes with restriction facets — libleptris 1.9.319+; **instance validation** `xsd.validate(doc)` → bool with enumerated `error_log`; `XSD.from_file(path)` resolves relative xs:include/xs:import schemaLocations (#1075 complete — content models, instance validation, identity constraints) — libleptris 1.9.321+ |
+| XSD (W3C XML Schema) | **tier 1** | `leptris.XSD(text)` — schema compilation + lexical validation: `valid_builtin("xs:integer", "42")` and `valid(type_name, lexical)` over user simpleTypes with restriction facets — libleptris 1.9.319+; **instance validation** `xsd.validate(doc)` (or an Element as the validation root) → bool with enumerated `error_log` (str-compatible entries with lxml's `.message`/`.line`/`.column`/`.level`/`.type`); `XSD.from_file(path)` resolves relative xs:include/xs:import schemaLocations (#1075 complete — content models, instance validation, identity constraints) — libleptris 1.9.321+ |
 | RELAX NG | **core subset** | `leptris.RelaxNG(schema)` / `.from_file(path)` — compile once, `.validate(doc)` → bool with Jing-shaped `.error_log`; element/attribute/text/data/value/choice/group/interleave/repeats/ref — libleptris 1.9.115+ ([#878](https://github.com/leptris/leptris/issues/878)) |
 | XML diff | **native** | `leptris.diff(a, b[, ignore_ws_text])` — digest-pruned ordered edit script (iterate `DiffOp(type, path, name, before, after)`; `serialize()` line-per-op) — libleptris 1.9.144+ |
 | XQuery | **1.0 core + 3.x increments** | `leptris.XQuery(query)` — FLWOR (`for`/`let`/`where`/`order by`/`return`/`group by`, positional `at`, tumbling/sliding windows), prolog (`declare variable`/`namespace`/`function local:*` incl. **external variables** with QT3-style select bindings via `variables=`),, constructors, `doc()`/`collection()`, try/catch, typeswitch — libleptris 1.9.68+; 3.1 remainder (maps/arrays, modules) tracked in [#684](https://github.com/leptris/leptris/issues/684) |
@@ -308,7 +308,13 @@ element built in another document into the target tree (one-pass
 re-home), and Clark-notation names (`"{uri}local"`) written through
 `create_element` / `create_child` / `set` emit the namespace
 declaration the output needs (`register_namespace` picks the prefix),
-so the serialized tree is always well-formed.
+so the serialized tree is always well-formed. `Element.remove(child)`
+detaches a child (lxml semantics; the detached element stays usable
+and re-attachable), elements compare equal when they denote the same
+node of the same document, and `schema.validate(element)` validates
+an element subtree — detached elements included — as the validation
+root. Strict parses (`recover=False`) reject undeclared namespace
+prefixes like lxml.
 
 | lxml | leptris | Notes |
 |---|---|---|
@@ -323,8 +329,8 @@ so the serialized tree is always well-formed.
 | `elem.find/findall/findtext` | same | accepts full XPath 1.0 — a superset of ElementPath — including `{uri}local` names |
 | `elem.xpath(expr, namespaces=…)` | same | plus `variables={…}` (leptris extension) |
 | `etree.c14n` / `etree.XInclude` | `c14n(…)` / `doc.process_xinclude()` | |
-| `etree.XMLSyntaxError` | `ParseError` | XPath failures raise `XPathError`; XSLT raises `XSLTError`, XQuery `XQueryError` — all subclass `LeptrisError` |
-| `etree.Element`/`SubElement`/`append`/`set` | `leptris.etree` or the **create path** | `etree.Element(tag)`/`etree.SubElement(parent, tag)` build without a Document; `Element.append`/`insert` adopt a child from another document; otherwise `Document.create()` + `create_element(name)` + `set_root()` (returns the installed element; foreign parentless elements adopt by copy, 1.9.298+), `Element.create_child(name)`/`append(el)`/`set(name, value)` + the `.text` setter — libleptris 1.9.216+; `remove` via `Document.remove_*` (doctype/child); Clark `"{uri}local"` names write namespace declarations |
+| `etree.XMLSyntaxError` | `ParseError` | XPath failures raise `XPathError` (`etree.XPathEvalError` for evaluation failures, a subclass); XSLT raises `XSLTError`, XQuery `XQueryError` — all subclass `LeptrisError` |
+| `etree.Element`/`SubElement`/`append`/`set` | `leptris.etree` or the **create path** | `etree.Element(tag)`/`etree.SubElement(parent, tag)` build without a Document; `Element.append`/`insert` adopt a child from another document; otherwise `Document.create()` + `create_element(name)` + `set_root()` (returns the installed element; foreign parentless elements adopt by copy, 1.9.298+), `Element.create_child(name)`/`append(el)`/`remove(child)`/`set(name, value)` + the `.text` setter — libleptris 1.9.216+; `remove` via `Document.remove_*` (doctype/child) for the rest; Clark `"{uri}local"` names write namespace declarations |
 | document-level comments / PIs | `doc.toplevel_comments()` / `doc.toplevel_pis()` | prolog then epilog; requires libleptris 1.9.3+ |
 | `etree.iterparse` | `leptris.iterparse(source, full_document=False)` | bounded by the largest subtree; yields `("end", element)`; elements borrowed until the next yield; tags resolve namespaces (Clark notation, libleptris 1.9.4+). **Truncated or malformed input raises ParseError** (both modes, libleptris 1.9.15+). `full_document=True` yields every element in completion order. Perf opt-outs: `skip_dup_detection=True` / `skip_source_positions=True` (libleptris 1.9.284+, ~48% faster on diagnostics-free streams) |
 | smart strings | plain `str` | XPath string/attribute results |

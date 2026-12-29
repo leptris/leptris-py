@@ -213,6 +213,32 @@ class TestInstanceValidation:
         ) as doc:
             assert xsd.validate(doc.root) is True
 
+    def test_detached_element_target(self):
+        # leptris-py#454: an Element that is no document's root is
+        # validated as the validation root (lxml semantics)
+        from leptris import etree
+
+        xsd = XSD(SCHEMA2)
+        order = etree.Element("order", {"ref": "2"})
+        etree.SubElement(order, "item", {"id": "9"})
+        assert xsd.validate(order) is True
+        bad = etree.Element("order")
+        etree.SubElement(bad, "item", {"id": "9"})
+        assert xsd.validate(bad) is False
+
+    def test_error_log_entries_carry_attributes(self):
+        # entries stay str-compatible and expose lxml's .message
+        xsd = XSD(SCHEMA2)
+        with Document.parse('<order><item id="1"/></order>') as doc:
+            assert xsd.validate(doc) is False
+        entry = xsd.error_log[0]
+        assert isinstance(entry, str)
+        assert entry.message == str(entry)
+        assert "ref" in entry.message
+        assert entry.line == 1
+        assert entry.level == 2
+        assert entry.type == entry.kind
+
     def test_closed_document_raises(self):
         from leptris.error import XSDError
 
