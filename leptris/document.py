@@ -48,6 +48,28 @@ _ACCEL = None
 _ACCEL_RESOLVED = False
 
 
+def _check_strict_namespaces(accel, address):
+    """Strict-parse namespace-prefix check (leptris-py#454): a
+    prefixed element/attribute name with no in-scope declaration is
+    rejected (lxml raises XMLSyntaxError; the engine accepts it)."""
+    problem = accel.check_namespaces(address)
+    if problem is None:
+        return
+    # the caller has not wrapped the document yet: release it first
+    accel.close_document(address)
+    is_attr, prefix, name, on, line = problem
+    if is_attr:
+        detail = (
+            f"Namespace prefix {prefix} for attribute {name} on {on}"
+            " is not defined"
+        )
+    else:
+        detail = f"Namespace prefix {prefix} on {name} is not defined"
+    if line:
+        detail += f", line {line}"
+    raise ParseError(detail)
+
+
 def _resolve_accel():
     global _ACCEL, _ACCEL_RESOLVED
     _ACCEL_RESOLVED = True
@@ -341,6 +363,8 @@ class Document:
                 )
                 if address is None:
                     raise ParseError(status_message(status))
+                if not recover:
+                    _check_strict_namespaces(_accel, address)
                 return cls._from_parts(address, registry)
 
         view = _ffi.ffi.from_buffer("char[]", data)
@@ -363,9 +387,12 @@ class Document:
                 bytes(data), recover
             )
             if address is not None:
+                _check_strict_namespaces(_accel, address)
                 return cls._from_parts(address, registry)
         if address is None:
             raise ParseError(status_message(status))
+        if not recover:
+            _check_strict_namespaces(_accel, address)
         return cls._from_parts(address, registry, view)
 
     @classmethod

@@ -33,7 +33,7 @@ from __future__ import annotations
 import abc
 import os
 
-from . import _clark, _ffi
+from . import _clark
 from .api import tostring as _tostring
 from .document import Document
 from .element import Element as _CoreElement
@@ -63,9 +63,9 @@ __all__ = [
 # lxml's etree.XMLSyntaxError is the parse error type
 XMLSyntaxError = ParseError
 
-# lxml's etree.XPathEvalError (an XPathError subclass there): the
-# binding raises XPathError, so the etree spelling aliases it and
-# every XPath failure is catchable under either name.
+# lxml's etree.XPathEvalError: the binding raises XPathError (and
+# its XPathEvalError subclass), so the etree spelling aliases
+# XPathError and every XPath failure is catchable under either name.
 XPathEvalError = XPathError
 
 
@@ -340,52 +340,6 @@ def _parser_kwargs(parser):
     return parser._parse_kwargs()
 
 
-def _unbound_prefix_error(prefix, local, owner, element):
-    if owner is None:
-        message = f"Namespace prefix {prefix} on {local} is not defined"
-    else:
-        message = (
-            f"Namespace prefix {prefix} for {local} on {owner}"
-            " is not defined"
-        )
-    line = element.sourceline
-    if line:
-        message = f"{message}, line {line}"
-    return XMLSyntaxError(message)
-
-
-def _check_namespace_prefixes(document):
-    """Namespace well-formedness for a strict parse (``XMLParser``
-    ``recover=False`` parity with lxml).
-
-    The engine's strict parse admits an undeclared prefix (the name
-    keeps its prefix and resolves to no namespace URI); lxml raises
-    ``XMLSyntaxError``. Walk the parsed tree once: only an element
-    carrying a prefix, or a prefixed attribute name, can fail."""
-    root = document.getroot()
-    if root is None:
-        return
-    lib = _ffi.lib
-    null = _ffi.ffi.NULL
-    for element in root.iter():
-        prefix = element.prefix
-        if prefix is not None and element.namespace is None:
-            raise _unbound_prefix_error(
-                prefix, element.tag, None, element
-            )
-        for name in element.keys():
-            attr_prefix, colon, local = name.partition(":")
-            if not colon or not attr_prefix:
-                continue
-            resolved = lib.leptris_element_namespace_for_prefix(
-                element._cd(), attr_prefix.encode("utf-8")
-            )
-            if resolved == null:
-                raise _unbound_prefix_error(
-                    attr_prefix, local, element.tag, element
-                )
-
-
 def fromstring(text, parser=None):
     """Parse XML from a str or bytes; returns the root Element.
 
@@ -394,10 +348,7 @@ def fromstring(text, parser=None):
     :class:`XMLSyntaxError` on an undeclared namespace prefix, as
     lxml does; ``recover=True`` keeps the best-effort tree.
     """
-    kwargs = _parser_kwargs(parser)
-    document = Document.parse(text, **kwargs)
-    if not kwargs.get("recover"):
-        _check_namespace_prefixes(document)
+    document = Document.parse(text, **_parser_kwargs(parser))
     return document.getroot()
 
 
@@ -417,18 +368,13 @@ def parse(source, parser=None, base_url=None):
         data = source.read()
         if isinstance(data, str):
             data = data.encode("utf-8")
-        document = Document.parse(data, **kwargs)
-    else:
-        path = os.fspath(source)
-        if not any(kwargs.values()):
-            document = Document.parse_file(path)
-        else:
-            with open(path, "rb") as handle:
-                data = handle.read()
-            document = Document.parse(data, **kwargs)
-    if not kwargs.get("recover"):
-        _check_namespace_prefixes(document)
-    return document
+        return Document.parse(data, **kwargs)
+    path = os.fspath(source)
+    if not any(kwargs.values()):
+        return Document.parse_file(path)
+    with open(path, "rb") as handle:
+        data = handle.read()
+    return Document.parse(data, **kwargs)
 
 
 def tostring(

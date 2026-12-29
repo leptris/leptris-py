@@ -172,9 +172,11 @@ static struct {
      * new/cast/free per small-document stream) */
     void *(*iterparse_new_ex_flags)(const char *, size_t, int, unsigned);
     void (*iterparse_free)(void *);
+    /* strict-parse namespace-prefix check (leptris-py#454) */
+    const char *(*attribute_namespace_uri)(void *);
 } Fns;
 
-#define FN_COUNT 82
+#define FN_COUNT 83
 
 static int bound = 0;
 static PyObject *LeptrisErrorType = NULL;
@@ -1284,6 +1286,7 @@ accel_bind(PyObject *module, PyObject *args)
     (void **)&Fns.element_attributes_snapshot,
     (void **)&Fns.iterparse_new_ex_flags,
     (void **)&Fns.iterparse_free,
+    (void **)&Fns.attribute_namespace_uri,
     };
     for (Py_ssize_t i = 0; i < FN_COUNT; i++) {
         PyObject *item = PyList_Check(fast)
@@ -2611,6 +2614,116 @@ declared_non_utf8(const char *p, size_t n)
     return 0;
 }
 
+/* ---- strict-parse namespace-prefix check (leptris-py#454) ----
+ *
+ * lxml rejects a document whose element/attribute name carries a
+ * prefix with no in-scope declaration (XML Namespaces §3); the
+ * engine's parser accepts it. The check runs after a strict parse:
+ * a prefixed name requires a ':' byte in the source, so the caller
+ * gates the walk on a memchr (zero cost when absent); the walk
+ * itself allocates nothing. */
+
+static void *
+namespace_next_element(void *el, void *root)
+{
+    void *child = Fns.element_first_child_any(el);
+    if (child != NULL)
+        return child;
+    while (el != root) {
+        void *sib = Fns.element_next_sibling_any(el);
+        if (sib != NULL)
+            return sib;
+        el = Fns.element_parent(el);
+        if (el == NULL)
+            return NULL;
+    }
+    return NULL;
+}
+
+/* 1 when every prefixed name resolves; 0 with the first offender's
+ * details (out_prefix/out_prefix_len: the prefix; for an attribute
+ * name it is the "x" slice of "x:y"). */
+static int
+namespace_prefixes_ok(void *root, const char **out_prefix,
+                      Py_ssize_t *out_prefix_len, const char **out_name,
+                      const char **out_on, int *out_is_attr, int *out_line)
+{
+    void *el = root;
+    while (el != NULL) {
+        const char *prefix = Fns.element_prefix_fn(el);
+        if (prefix != NULL && prefix[0] != '\0' &&
+            Fns.element_namespace(el) == NULL) {
+            *out_prefix = prefix;
+            *out_prefix_len = (Py_ssize_t)strlen(prefix);
+            *out_name = Fns.element_name(el);
+            *out_on = NULL;
+            *out_is_attr = 0;
+            *out_line = Fns.node_line(Fns.element_as_node(el));
+            return 0;
+        }
+        void *attr = Fns.element_first_attribute(el);
+        while (attr != NULL) {
+            const char *name = Fns.attribute_get_name(attr);
+            const char *colon =
+                (name != NULL) ? strchr(name, ':') : NULL;
+            if (colon != NULL &&
+                Fns.attribute_namespace_uri(attr) == NULL) {
+                *out_prefix = name;
+                *out_prefix_len = (Py_ssize_t)(colon - name);
+                *out_name = name;
+                *out_on = Fns.element_name(el);
+                *out_is_attr = 1;
+                *out_line = Fns.node_line(Fns.element_as_node(el));
+                return 0;
+            }
+            attr = Fns.attribute_next(attr);
+        }
+        el = namespace_next_element(el, root);
+    }
+    return 1;
+}
+
+/* Raise ParseError with lxml's wording for the offending name. */
+static void
+set_namespace_parse_error(const char *prefix, Py_ssize_t prefix_len,
+                          const char *name, const char *on, int is_attr,
+                          int line)
+{
+    PyObject *module = PyImport_ImportModule("leptris.error");
+    if (module == NULL)
+        return;
+    PyObject *cls = PyObject_GetAttrString(module, "ParseError");
+    Py_DECREF(module);
+    if (cls == NULL)
+        return;
+    PyObject *prefix_obj =
+        PyUnicode_DecodeUTF8(prefix, prefix_len, "replace");
+    if (prefix_obj == NULL) {
+        Py_DECREF(cls);
+        return;
+    }
+    PyObject *msg = NULL;
+    if (is_attr) {
+        msg = PyUnicode_FromFormat(
+            "Namespace prefix %U for attribute %s on %s is not defined"
+            ", line %d",
+            prefix_obj, name != NULL ? name : "",
+            on != NULL ? on : "", line);
+    } else {
+        msg = PyUnicode_FromFormat(
+            "Namespace prefix %U on %s is not defined, line %d",
+            prefix_obj, name != NULL ? name : "", line);
+    }
+    Py_DECREF(prefix_obj);
+    if (msg == NULL) {
+        Py_DECREF(cls);
+        return;
+    }
+    PyErr_SetObject(cls, msg);
+    Py_DECREF(msg);
+    Py_DECREF(cls);
+}
+
 static PyObject *
 accel_parse_document(PyObject *module, PyObject *args)
 {
@@ -2663,6 +2776,11 @@ accel_parse_document(PyObject *module, PyObject *args)
         Py_DECREF(buffer);
         return NULL;
     }
+    /* A prefixed name needs a ':' in the source: gate the strict
+     * namespace walk on this scan (before the in-place parse starts
+     * rewriting the buffer). */
+    int maybe_prefixed =
+        (memchr(writable, ':', (size_t)length) != NULL);
     int status = 0;
     void *doc;
     if (recover || flags) {
@@ -2675,7 +2793,25 @@ accel_parse_document(PyObject *module, PyObject *args)
         Py_DECREF(buffer);
         Py_RETURN_NONE; /* the caller's cold path parses again & raises */
     }
-    Fns.document_root(doc); /* promote flat-path documents (#550) */
+    /* promote flat-path documents (#550) */
+    void *root = Fns.document_root(doc);
+    if (!recover && maybe_prefixed && root != NULL) {
+        const char *bad_prefix = NULL, *bad_name = NULL, *bad_on = NULL;
+        Py_ssize_t bad_prefix_len = 0;
+        int bad_is_attr = 0, bad_line = 0;
+        if (!namespace_prefixes_ok(root, &bad_prefix, &bad_prefix_len,
+                                   &bad_name, &bad_on, &bad_is_attr,
+                                   &bad_line)) {
+            /* format the error while the document owns the name
+             * strings, then release document and buffer */
+            set_namespace_parse_error(bad_prefix, bad_prefix_len,
+                                      bad_name, bad_on, bad_is_attr,
+                                      bad_line);
+            Fns.document_free(doc);
+            Py_DECREF(buffer);
+            return NULL;
+        }
+    }
     PyObject *registry = make_registry_capsule();
     if (registry == NULL) {
         Py_DECREF(buffer);
@@ -2740,11 +2876,59 @@ accel_parse_file(PyObject *module, PyObject *args)
     void *doc = Fns.parse_file(path, &status);
     if (doc == NULL)
         return Py_BuildValue("(OOi)", Py_None, Py_None, status);
-    Fns.document_root(doc);
+    void *root = Fns.document_root(doc);
+    if (root != NULL) {
+        const char *bad_prefix = NULL, *bad_name = NULL, *bad_on = NULL;
+        Py_ssize_t bad_prefix_len = 0;
+        int bad_is_attr = 0, bad_line = 0;
+        if (!namespace_prefixes_ok(root, &bad_prefix, &bad_prefix_len,
+                                   &bad_name, &bad_on, &bad_is_attr,
+                                   &bad_line)) {
+            set_namespace_parse_error(bad_prefix, bad_prefix_len,
+                                      bad_name, bad_on, bad_is_attr,
+                                      bad_line);
+            Fns.document_free(doc);
+            return NULL;
+        }
+    }
     PyObject *registry = make_registry_capsule();
     if (registry == NULL)
         return NULL;
     return Py_BuildValue("(NOi)", PyLong_FromVoidPtr(doc), registry, status);
+}
+
+/* check_namespaces(document_address) -> None | (is_attr, prefix,
+ * name, on, line). The cold-path strict namespace-prefix check
+ * (leptris-py#454); the fast parse lane runs the same walk inside
+ * parse_document. */
+static PyObject *
+accel_check_namespaces(PyObject *module, PyObject *args)
+{
+    unsigned long long address;
+    if (!PyArg_ParseTuple(args, "K", &address))
+        return NULL;
+    if (!bound)
+        Py_RETURN_NONE;
+    void *doc = (void *)(uintptr_t)address;
+    if (doc == NULL)
+        Py_RETURN_NONE;
+    void *root = Fns.document_root(doc);
+    if (root == NULL)
+        Py_RETURN_NONE;
+    const char *bad_prefix = NULL, *bad_name = NULL, *bad_on = NULL;
+    Py_ssize_t bad_prefix_len = 0;
+    int bad_is_attr = 0, bad_line = 0;
+    if (namespace_prefixes_ok(root, &bad_prefix, &bad_prefix_len,
+                              &bad_name, &bad_on, &bad_is_attr, &bad_line))
+        Py_RETURN_NONE;
+    PyObject *prefix_obj = PyUnicode_DecodeUTF8(
+        bad_prefix != NULL ? bad_prefix : "", bad_prefix_len, "replace");
+    if (prefix_obj == NULL)
+        return NULL;
+    return Py_BuildValue(
+        "(ONssi)", bad_is_attr ? Py_True : Py_False, prefix_obj,
+        bad_name != NULL ? bad_name : "",
+        bad_on != NULL ? bad_on : "", bad_line);
 }
 
 /* close_document(address) -> None */
@@ -4039,6 +4223,9 @@ static PyMethodDef accel_methods[] = {
      "parse_inplace(address, length, recover, flags) -> (address|None, registry|None, status)"},
     {"parse_file", accel_parse_file, METH_VARARGS,
      "parse_file(path_bytes) -> (address|None, registry|None, status)"},
+    {"check_namespaces", accel_check_namespaces, METH_VARARGS,
+     "check_namespaces(document_address) -> None | (is_attr, prefix,"
+     " name, on, line)"},
     {"close_document", accel_close_document, METH_VARARGS,
      "close_document(address) -> None"},
     {"document_root", accel_document_root, METH_VARARGS,

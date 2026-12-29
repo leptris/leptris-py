@@ -137,7 +137,7 @@ engine — the matrix below is **measured against libleptris 1.9.32**
 | XPath 2.0 | **grammar complete** | ✓ quantified (`some`/`every`), set algebra (`union`/`intersect`/`except`), node comparisons (`is`, `<<`, `>>`), `()`, `ends-with`, `deep-equal`, value comparisons, `cast`/`castable`/`treat`/`instance of`, function items + HOFs (1.9.73+) · function slices by group (sequences, regex, `math:`, strings/QNames/URIs, dates, `xs:` constructors); remaining: `format-date`/`format-time`, JSON, `map:`/`array:` constructors · `format-number` works in plain XPath since 1.9.80 |
 | XPath 3.1 | lane 0 | ✓ `let`, simple map `!`, arrow `=>`, string concat `\|\|` — through both `XPath()` and XSLT · ✗ function items, inline functions, maps, arrays, string constructors |
 | DTD | **validation** | `leptris.DTD(text)` / `.from_file(path)` / `.from_document(doc)` (the DOCTYPE internal subset, doc-owned) — compile once, `.validate(doc)` → bool with `.error_log` (message/element/line/column); `.parse_external_subset(text)` merges external declarations (first-decl-wins), `.set_pe_loader(fn)` resolves external parameter entities with application-owned I/O — libleptris 1.9.202+ |
-| XSD (W3C XML Schema) | **tier 1** | `leptris.XSD(text)` — schema compilation + lexical validation: `valid_builtin("xs:integer", "42")` and `valid(type_name, lexical)` over user simpleTypes with restriction facets — libleptris 1.9.319+; **instance validation** `xsd.validate(doc)` → bool with enumerated `error_log` (each entry a `str` subclass carrying `.message`, `.line`, `.column`, `.kind`, `.component`; a document-less `create_element` element validates as the root of a copy); `XSD.from_file(path)` resolves relative xs:include/xs:import schemaLocations (#1075 complete — content models, instance validation, identity constraints) — libleptris 1.9.321+ |
+| XSD (W3C XML Schema) | **tier 1** | `leptris.XSD(text)` — schema compilation + lexical validation: `valid_builtin("xs:integer", "42")` and `valid(type_name, lexical)` over user simpleTypes with restriction facets — libleptris 1.9.319+; **instance validation** `xsd.validate(doc)` (or an Element as the validation root — a document-less `etree.Element`/`create_element` element validates as the root of a copy) → bool with enumerated `error_log` (str-compatible entries with lxml's `.message`/`.line`/`.column`/`.level`/`.type`, plus the engine's `.kind`/`.component`); `XSD.from_file(path)` resolves relative xs:include/xs:import schemaLocations (#1075 complete — content models, instance validation, identity constraints) — libleptris 1.9.321+ |
 | RELAX NG | **core subset** | `leptris.RelaxNG(schema)` / `.from_file(path)` — compile once, `.validate(doc)` → bool with Jing-shaped `.error_log`; element/attribute/text/data/value/choice/group/interleave/repeats/ref — libleptris 1.9.115+ ([#878](https://github.com/leptris/leptris/issues/878)) |
 | XML diff | **native** | `leptris.diff(a, b[, ignore_ws_text])` — digest-pruned ordered edit script (iterate `DiffOp(type, path, name, before, after)`; `serialize()` line-per-op) — libleptris 1.9.144+ |
 | XQuery | **1.0 core + 3.x increments** | `leptris.XQuery(query)` — FLWOR (`for`/`let`/`where`/`order by`/`return`/`group by`, positional `at`, tumbling/sliding windows), prolog (`declare variable`/`namespace`/`function local:*` incl. **external variables** with QT3-style select bindings via `variables=`),, constructors, `doc()`/`collection()`, try/catch, typeswitch — libleptris 1.9.68+; 3.1 remainder (maps/arrays, modules) tracked in [#684](https://github.com/leptris/leptris/issues/684) |
@@ -309,14 +309,16 @@ re-home), and Clark-notation names (`"{uri}local"`) written through
 `create_element` / `create_child` / `set` emit the namespace
 declaration the output needs (`register_namespace` picks the prefix),
 so the serialized tree is always well-formed. `Element.remove(child)`
-detaches a direct child (lxml's `ValueError` for a non-child), element
-equality and hashing are identity on the underlying node
-(`parent[0] == child`), `etree.XPathEvalError` is the etree spelling of
-`leptris.XPathError`, `XMLSchema.validate` accepts an Element built by
-`etree.Element` (validated as the root of a copy, the caller's tree
-untouched), `XMLSchema.error_log` entries carry lxml's `.message` /
-`.line` / `.column` fields, and a strict parse (`recover=False`)
-rejects an undeclared namespace prefix with `XMLSyntaxError`.
+detaches a child (lxml semantics: `ValueError` for a non-child; the
+detached element stays usable and re-attachable), elements compare
+equal and hash equal when they denote the same node of the same
+document (`parent[0] == child`), `etree.XPathEvalError` is the etree
+spelling of `leptris.XPathError`, `schema.validate(element)` validates
+an element subtree — detached and document-less elements included — as
+the validation root (the caller's tree untouched), and
+`XMLSchema.error_log` entries carry lxml's `.message` / `.line` /
+`.column` / `.level` / `.type` fields. Strict parses (`recover=False`)
+reject undeclared namespace prefixes like lxml.
 
 | lxml | leptris | Notes |
 |---|---|---|
