@@ -959,3 +959,146 @@ class TestUnboundPrefixes:
             Document.parse("<a><x:b/></a>")
         with Document.parse("<a><x:b/></a>", recover=True) as doc:
             assert doc.getroot()[0].prefix == "x"
+
+
+class TestTextTailSetters:
+    """#461: ElementTree/lxml semantics for the .text and .tail
+    setters — None clears the run, strings replace it, child nodes
+    stay in place."""
+
+    def test_issue_repro_factory_elements(self):
+        root = etree.Element("a")
+        child = etree.SubElement(root, "b")
+        child.text = None
+        child.tail = None
+        assert child.text is None
+        assert child.tail is None
+        assert etree.tostring(root) == b"<a><b/></a>"
+
+    def test_text_none_clears_text_and_keeps_children(self):
+        root = etree.fromstring("<a>old<b>x</b>tail</a>")
+        root.text = None
+        assert root.text is None
+        assert [child.tag for child in root] == ["b"]
+        assert root[0].text == "x"
+        assert root[0].tail == "tail"
+        assert etree.tostring(root) == b"<a><b>x</b>tail</a>"
+
+    def test_text_none_without_text_is_noop(self):
+        root = etree.fromstring("<a><b>keep</b></a>")
+        root.text = None
+        assert root.text is None
+        assert etree.tostring(root) == b"<a><b>keep</b></a>"
+        empty = etree.fromstring("<a/>")
+        empty.text = None
+        assert empty.text is None
+        assert etree.tostring(empty) == b"<a/>"
+
+    def test_text_none_removes_merged_cdata_run(self):
+        root = etree.fromstring("<a>x<![CDATA[y]]>z<b/>t</a>")
+        assert root.text == "xyz"
+        root.text = None
+        assert root.text is None
+        assert etree.tostring(root) == b"<a><b/>t</a>"
+
+    def test_text_none_only_text_leaves_empty_element(self):
+        root = etree.fromstring("<a>only</a>")
+        root.text = None
+        assert root.text is None
+        assert etree.tostring(root) == b"<a/>"
+
+    def test_text_none_then_set_text(self):
+        root = etree.fromstring("<a>old<b>x</b></a>")
+        root.text = None
+        root.text = "new"
+        assert root.text == "new"
+        assert etree.tostring(root) == b"<a>new<b>x</b></a>"
+
+    def test_text_setter_keeps_children(self):
+        root = etree.fromstring("<a>old<b>x</b>tail</a>")
+        root.text = "new"
+        assert root.text == "new"
+        assert root[0].text == "x"
+        assert root[0].tail == "tail"
+        assert etree.tostring(root) == b"<a>new<b>x</b>tail</a>"
+
+    def test_del_text_clears_text(self):
+        root = etree.fromstring("<a>old<b/></a>")
+        del root.text
+        assert root.text is None
+        assert etree.tostring(root) == b"<a><b/></a>"
+
+    def test_tail_none_clears_tail(self):
+        root = etree.fromstring("<a><b/>tail<c/>after</a>")
+        root[0].tail = None
+        assert root[0].tail is None
+        assert root[1].tail == "after"
+        assert etree.tostring(root) == b"<a><b/><c/>after</a>"
+
+    def test_tail_none_removes_merged_cdata_run(self):
+        root = etree.fromstring("<a><b/>t<![CDATA[u]]>v<c/></a>")
+        assert root[0].tail == "tuv"
+        root[0].tail = None
+        assert root[0].tail is None
+        assert etree.tostring(root) == b"<a><b/><c/></a>"
+
+    def test_tail_none_without_tail_is_noop(self):
+        root = etree.fromstring("<a><b/></a>")
+        root[0].tail = None
+        assert root[0].tail is None
+        assert etree.tostring(root) == b"<a><b/></a>"
+
+    def test_tail_set_and_replace(self):
+        root = etree.fromstring("<a><b/><c/></a>")
+        root[0].tail = "one"
+        assert root[0].tail == "one"
+        assert etree.tostring(root) == b"<a><b/>one<c/></a>"
+        root[0].tail = "two"
+        assert root[0].tail == "two"
+        assert etree.tostring(root) == b"<a><b/>two<c/></a>"
+
+    def test_tail_set_after_cdata_run_serializes_as_text(self):
+        root = etree.fromstring("<a><b/><![CDATA[old]]>t<c/></a>")
+        root[0].tail = "new"
+        assert root[0].tail == "new"
+        assert etree.tostring(root) == b"<a><b/>new<c/></a>"
+
+    def test_del_tail_clears_tail(self):
+        root = etree.fromstring("<a><b/>tail<c/></a>")
+        del root[0].tail
+        assert root[0].tail is None
+        assert etree.tostring(root) == b"<a><b/><c/></a>"
+
+    def test_tail_on_standalone_element(self):
+        element = etree.Element("a")
+        element.tail = "x"
+        assert element.tail == "x"
+        element.tail = "y"
+        assert element.tail == "y"
+        element.tail = None
+        assert element.tail is None
+
+    def test_roundtrip_matches_elementtree(self):
+        import xml.etree.ElementTree as stdlib_et
+
+        payload = "<a>t1<b>x</b>t2<c>y</c>t3</a>"
+        ours = etree.fromstring(payload)
+        ref = stdlib_et.fromstring(payload)
+
+        ours.text = None
+        ref.text = None
+        assert etree.tostring(ours) == stdlib_et.tostring(ref)
+
+        ours.text = "T"
+        ref.text = "T"
+        assert etree.tostring(ours) == stdlib_et.tostring(ref)
+
+        ours[0].tail = None
+        ref[0].tail = None
+        assert etree.tostring(ours) == stdlib_et.tostring(ref)
+
+        ours[0].tail = "B"
+        ref[0].tail = "B"
+        assert etree.tostring(ours) == stdlib_et.tostring(ref)
+        assert ours[0].tail == ref[0].tail == "B"
+        assert etree.tostring(ours) == b"<a>T<b>x</b>B<c>y</c>t3</a>"

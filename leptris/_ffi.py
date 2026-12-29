@@ -310,8 +310,11 @@ ffi.cdef(
         LeptrisElement element, LeptrisElement* moved_out);
 
     const char* leptris_text_node_get_content(LeptrisNodeRef node);
+    LeptrisNodeRef leptris_text_node_create(LeptrisDocument doc, const char* content);
+    LeptrisStatus leptris_text_node_set_content(LeptrisNodeRef node, const char* content);
     const char* leptris_comment_node_get_content(LeptrisNodeRef node);
     const char* leptris_cdata_node_get_content(LeptrisNodeRef node);
+    LeptrisStatus leptris_cdata_node_set_content(LeptrisNodeRef node, const char* content);
     const char* leptris_pi_node_get_target(LeptrisNodeRef node);
     const char* leptris_pi_node_get_data(LeptrisNodeRef node);
 
