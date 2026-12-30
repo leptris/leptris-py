@@ -62,6 +62,25 @@ typedef struct AccelElement {
 static PyTypeObject *ElementType;
 static PyTypeObject *ReadOnlyDictType;
 static PyObject *iter_cache_attr_name; /* interned "_accel_iter_cache" */
+static PyObject *accel_registry_attr_name; /* interned "_accel_registry" */
+static PyObject *raw_addr_attr_name;        /* interned "_raw_addr" */
+/* Plain Python maker registered by document.py:
+ * (cls, address, registry, buffer) -> Document.  Calling it directly
+ * avoids the per-parse PyObject_CallMethod attr lookup + classmethod
+ * descriptor binding in the parse fast path. */
+static PyObject *document_factory = NULL;
+/* Exact Document class + its cffi NULL sentinel (for the _ptr slot)
+ * + cached slot names: parse_document builds the exact Document
+ * wrapper in C (no Python _make_document frame) and only falls back
+ * to document_factory for subclasses or unregistered use. */
+static PyObject *document_type = NULL;
+static PyObject *document_null = NULL;
+static PyObject *object_new_fn = NULL;
+static PyObject *slot_ptr_name = NULL;
+static PyObject *slot_freed_name = NULL;
+static PyObject *slot_registry_name = NULL;
+static PyObject *slot_raw_name = NULL;
+static PyObject *slot_buffer_name = NULL;
 
 /* dict with assignment/removal disabled — the binding is read-only. */
 static int
@@ -291,7 +310,7 @@ registry_of(PyObject *document)
 {
     if (document == NULL || document == Py_None)
         return NULL;
-    PyObject *capsule = PyObject_GetAttrString(document, "_accel_registry");
+    PyObject *capsule = PyObject_GetAttr(document, accel_registry_attr_name);
     if (capsule == NULL) {
         PyErr_Clear();
         return NULL;
@@ -324,7 +343,7 @@ document_raw_for(AccelElement *self)
 {
     if (self->document == NULL || self->document == Py_None)
         return NULL;
-    PyObject *addr = PyObject_GetAttrString(self->document, "_raw_addr");
+    PyObject *addr = PyObject_GetAttr(self->document, raw_addr_attr_name);
     if (addr == NULL) {
         PyErr_Clear();
         return NULL;
@@ -1696,14 +1715,8 @@ accel_nodeset_ns(PyObject *module, PyObject *args)
 }
 
 static PyObject *
-accel_serialize_elem(PyObject *module, PyObject *args)
+serialize_elem_raw(void *raw, int indent, int declaration)
 {
-    unsigned long long address;
-    int indent, declaration;
-    if (!PyArg_ParseTuple(args, "Kii", &address, &indent, &declaration))
-        return NULL;
-    if (!bound)
-        Py_RETURN_NONE;
     /* The engine's non-NULL options path is measurably slower even
      * for defaults - pass NULL unless something is requested. */
     void *options = NULL;
@@ -1720,18 +1733,53 @@ accel_serialize_elem(PyObject *module, PyObject *args)
         Py_RETURN_NONE;
     /* 1.9.0: _into takes the options pointer directly - no
      * allocating fallback needed. */
-    size_t needed = Fns.element_serialize_into(
-        (void *)(uintptr_t)address, NULL, 0, NULL, options);
+    size_t needed = Fns.element_serialize_into(raw, NULL, 0, NULL, options);
     if (needed == 0)
         Py_RETURN_NONE;
     PyObject *bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(needed - 1));
     if (bytes == NULL)
         return NULL;
     size_t written = 0;
-    Fns.element_serialize_into((void *)(uintptr_t)address,
-                               PyBytes_AsString(bytes), needed, &written,
+    Fns.element_serialize_into(raw, PyBytes_AsString(bytes), needed, &written,
                                options);
     return bytes;
+}
+
+static PyObject *
+accel_serialize_elem(PyObject *module, PyObject *args)
+{
+    unsigned long long address;
+    int indent, declaration;
+    if (!PyArg_ParseTuple(args, "Kii", &address, &indent, &declaration))
+        return NULL;
+    if (!bound)
+        Py_RETURN_NONE;
+    return serialize_elem_raw((void *)(uintptr_t)address, indent, declaration);
+}
+
+/* serialize_elem_obj(element, indent, declaration) -> bytes | None.
+ * The Element-object face of serialize_elem for the default-options
+ * tostring fast path (leptris-py#469): one C call, no per-call
+ * element._raw / document._freed Python attribute hops; a closed
+ * document's wrappers carry ACCEL_RAW_INVALID and answer None (the
+ * caller's general path raises the closed-document error). */
+static PyObject *
+accel_serialize_elem_obj(PyObject *module, PyObject *args)
+{
+    PyObject *element;
+    int indent, declaration;
+    if (!PyArg_ParseTuple(args, "Oii", &element, &indent, &declaration))
+        return NULL;
+    if (!bound)
+        Py_RETURN_NONE;
+    if (!PyObject_TypeCheck(element, ElementType)) {
+        PyErr_SetString(PyExc_TypeError, "expected an Element");
+        return NULL;
+    }
+    AccelElement *el = (AccelElement *)element;
+    if (el->raw == NULL || el->raw == ACCEL_RAW_INVALID)
+        Py_RETURN_NONE;
+    return serialize_elem_raw(el->raw, indent, declaration);
 }
 
 /* First element child whose name matches, via the element sibling
@@ -3040,11 +3088,57 @@ accel_parse_document(PyObject *module, PyObject *args)
     }
     PyObject *registry = make_registry_capsule();
     if (registry == NULL) {
+        Fns.document_free(doc);
         Py_DECREF(buffer);
         return NULL;
     }
-    PyObject *wrapped = PyObject_CallMethod(
-        cls, "_from_parts", "LOO", (long long)(intptr_t)doc, registry, buffer);
+    PyObject *wrapped = NULL;
+    if (document_type != NULL && cls == document_type
+        && object_new_fn != NULL && document_null != NULL) {
+        /* Exact Document class: build the wrapper in C (object.__new__
+         * + the five slot writes) — no Python _make_document frame. */
+        PyObject *doc_obj =
+            PyObject_CallFunctionObjArgs(object_new_fn, cls, NULL);
+        if (doc_obj != NULL) {
+            PyObject *address = PyLong_FromVoidPtr(doc);
+            int ok = address != NULL
+                && PyObject_SetAttr(doc_obj, slot_ptr_name, document_null) == 0
+                && PyObject_SetAttr(doc_obj, slot_registry_name, registry) == 0
+                && PyObject_SetAttr(doc_obj, slot_raw_name, address) == 0
+                && PyObject_SetAttr(doc_obj, slot_buffer_name, buffer) == 0
+                && PyObject_SetAttr(doc_obj, slot_freed_name, Py_False) == 0;
+            if (ok) {
+                wrapped = doc_obj;
+            } else {
+                /* mark freed so __del__ (close) is a no-op on the
+                 * partially-built object */
+                PyObject_SetAttr(doc_obj, slot_freed_name, Py_True);
+                Py_DECREF(doc_obj);
+            }
+            Py_XDECREF(address);
+        }
+    } else if (document_factory != NULL) {
+        PyObject *address = PyLong_FromVoidPtr(doc);
+        if (address == NULL) {
+            Fns.document_free(doc);
+            Py_DECREF(registry);
+            Py_DECREF(buffer);
+            return NULL;
+        }
+        wrapped = PyObject_CallFunctionObjArgs(
+            document_factory, cls, address, registry, buffer, NULL);
+        Py_DECREF(address);
+    } else {
+        wrapped = PyObject_CallMethod(
+            cls, "_from_parts", "LOO", (long long)(intptr_t)doc,
+            registry, buffer);
+    }
+    if (wrapped == NULL) {
+        Fns.document_free(doc);
+        Py_DECREF(registry);
+        Py_DECREF(buffer);
+        return NULL;
+    }
     Py_DECREF(registry);
     Py_DECREF(buffer);
     return wrapped;
@@ -3166,6 +3260,75 @@ accel_close_document(PyObject *module, PyObject *args)
         return NULL;
     if (bound)
         Fns.document_free((void *)(uintptr_t)address);
+    Py_RETURN_NONE;
+}
+
+/* release_document(address, registry_capsule | None) -> None.
+ * One-call teardown for Document.close(): invalidate the element
+ * registry (same walk as invalidate) and free the engine document.
+ * Saves a Python->C call per closed document in the parse/drop
+ * loop. */
+static PyObject *
+accel_release_document(PyObject *module, PyObject *args)
+{
+    unsigned long long address;
+    PyObject *capsule;
+    if (!PyArg_ParseTuple(args, "KO", &address, &capsule))
+        return NULL;
+    if (capsule != Py_None && PyCapsule_CheckExact(capsule)) {
+        Registry *reg =
+            (Registry *)PyCapsule_GetPointer(capsule, "leptris.registry");
+        if (reg == NULL) {
+            if (PyErr_Occurred())
+                return NULL;
+        } else {
+            AccelElement *el = reg->first;
+            while (el != NULL) {
+                AccelElement *next = el->next;
+                el->raw = ACCEL_RAW_INVALID;
+                PyObject *tmp = el->ptr;
+                Py_INCREF(Py_None);
+                el->ptr = Py_None;
+                Py_XDECREF(tmp);
+                el->prev = NULL;
+                el->next = NULL;
+                el->registry = NULL;
+                el = next;
+            }
+            reg->first = NULL;
+            reg->last = NULL;
+            reg->memo_seq = NULL;
+        }
+    }
+    if (bound && address != 0)
+        Fns.document_free((void *)(uintptr_t)address);
+    Py_RETURN_NONE;
+}
+
+/* set_document_factory(fn, cls, null_obj) -> None. Registers the plain
+ * Python maker (cls, address, registry, buffer) -> Document, the exact
+ * Document class the C-side constructor fills slots for, and the cffi
+ * NULL sentinel parse_document stores in the _ptr slot. */
+static PyObject *
+accel_set_document_factory(PyObject *module, PyObject *args)
+{
+    PyObject *factory, *cls, *null_obj;
+    if (!PyArg_ParseTuple(args, "OOO", &factory, &cls, &null_obj))
+        return NULL;
+    if (!PyCallable_Check(factory) || !PyType_Check(cls)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "expected a callable factory and a class");
+        return NULL;
+    }
+    Py_INCREF(factory);
+    Py_XDECREF(document_factory);
+    document_factory = factory;
+    Py_INCREF(cls);
+    Py_XDECREF(document_type);
+    document_type = cls;
+    Py_INCREF(null_obj);
+    Py_XDECREF(document_null);
+    document_null = null_obj;
     Py_RETURN_NONE;
 }
 
@@ -4435,6 +4598,8 @@ static PyMethodDef accel_methods[] = {
      "find_first(address, name, document) -> Element | None"},
     {"serialize_elem", accel_serialize_elem, METH_VARARGS,
      "serialize_elem(address, indent, declaration) -> bytes | None"},
+    {"serialize_elem_obj", accel_serialize_elem_obj, METH_VARARGS,
+     "serialize_elem_obj(element, indent, declaration) -> bytes | None"},
     {"parse", accel_parse, METH_VARARGS,
      "parse(data, recover) -> (address|None, registry|None, status)"},
     {"parse_with_encoding", accel_parse_with_encoding, METH_VARARGS,
@@ -4454,6 +4619,10 @@ static PyMethodDef accel_methods[] = {
      " name, on, line)"},
     {"close_document", accel_close_document, METH_VARARGS,
      "close_document(address) -> None"},
+    {"release_document", accel_release_document, METH_VARARGS,
+     "release_document(address, registry_capsule | None) -> None"},
+    {"set_document_factory", accel_set_document_factory, METH_VARARGS,
+     "set_document_factory(fn, cls, null_obj) -> None"},
     {"document_root", accel_document_root, METH_VARARGS,
      "document_root(address, document) -> Element | None"},
     {"compiled_eval", accel_compiled_eval, METH_VARARGS,
@@ -4545,6 +4714,33 @@ PyInit__leptrisaccel(void)
     }
     iter_cache_attr_name = PyUnicode_InternFromString("_accel_iter_cache");
     if (iter_cache_attr_name == NULL) {
+        Py_DECREF(module);
+        return NULL;
+    }
+    accel_registry_attr_name = PyUnicode_InternFromString("_accel_registry");
+    if (accel_registry_attr_name == NULL) {
+        Py_DECREF(module);
+        return NULL;
+    }
+    raw_addr_attr_name = PyUnicode_InternFromString("_raw_addr");
+    if (raw_addr_attr_name == NULL) {
+        Py_DECREF(module);
+        return NULL;
+    }
+    slot_ptr_name = PyUnicode_InternFromString("_ptr");
+    slot_freed_name = PyUnicode_InternFromString("_freed");
+    slot_registry_name = PyUnicode_InternFromString("_accel_registry");
+    slot_raw_name = PyUnicode_InternFromString("_raw_addr");
+    slot_buffer_name = PyUnicode_InternFromString("_buffer");
+    if (slot_ptr_name == NULL || slot_freed_name == NULL
+        || slot_registry_name == NULL || slot_raw_name == NULL
+        || slot_buffer_name == NULL) {
+        Py_DECREF(module);
+        return NULL;
+    }
+    object_new_fn = PyObject_GetAttrString(
+        (PyObject *)&PyBaseObject_Type, "__new__");
+    if (object_new_fn == NULL) {
         Py_DECREF(module);
         return NULL;
     }
