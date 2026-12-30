@@ -305,12 +305,14 @@ class Document:
         the same name) — ~35% faster on pretty-printed documents,
         and pretty-printing via tostring() re-indents anyway.
 
-        Perf opt-outs (libleptris 1.9.273+): with
-        ``skip_dup_detection=True`` duplicate attributes are
-        admitted silently (first still wins for queries; no
-        recover diagnostic); with ``skip_source_positions=True``
-        element source columns degrade to zeros (lines still
-        resolve). Defaults keep every feature ON."""
+        Duplicate attributes: since libleptris 1.10.27 (#2545) the
+        default strict lane rejects them (XML 1.0 Unique Att Spec,
+        libxml2 parity) with ParseError; ``recover=True`` keeps the
+        first definition and records a RECOVER diagnostic; with
+        ``skip_dup_detection=True`` duplicates are admitted silently
+        (first still wins for queries; no diagnostic). With
+        ``skip_source_positions=True`` element source columns degrade
+        to zeros (lines still resolve)."""
         # One-dispatch fast path: the writable copy, the declaration
         # sniff, the in-place engine parse, the registry and the
         # wrapper all happen in one accelerator call. None back means
@@ -650,9 +652,10 @@ class Document:
     def parse_diagnostics(self):
         """Recover-class events recorded while parsing this
         document (libleptris 1.9.206+): the input was not
-        conformant, the document is still usable (duplicate
-        attributes today). One :class:`ParseDiagnostic`
-        (kind, message) per event; empty for a clean parse.
+        conformant, the document is still usable (e.g. duplicate
+        attributes under ``recover=True``). One
+        :class:`ParseDiagnostic` (kind, message) per event; empty for
+        a clean parse.
 
         .. versionadded:: 1.9.208.0
         """

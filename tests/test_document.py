@@ -60,11 +60,14 @@ class TestDeclarationReads:
 class TestParseDiagnostics:
     def test_duplicate_attribute_records_recover_diag(self):
         from leptris.document import ParseDiagnostic
-        doc = Document.parse('<r a="1" a="2"><c/></r>')
+        # libleptris 1.10.27 (#2545): duplicates reject on the default
+        # lane; recover=True keeps first-wins and records the diag.
+        doc = Document.parse('<r a="1" a="2"><c/></r>', recover=True)
         (diag,) = doc.parse_diagnostics
         assert isinstance(diag, ParseDiagnostic)
         assert diag.kind == "RECOVER"
         assert "a" in diag.message and "redefin" in diag.message.lower()
+        assert doc.root.get("a") == "1"
 
     def test_clean_parse_has_no_diagnostics(self):
         assert Document.parse("<r><c/></r>").parse_diagnostics == []
