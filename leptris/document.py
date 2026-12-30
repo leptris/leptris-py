@@ -305,6 +305,13 @@ class Document:
         the same name) — ~35% faster on pretty-printed documents,
         and pretty-printing via tostring() re-indents anyway.
 
+        Duplicate attributes (engine 1.10.27+, leptris/leptris#2545,
+        XML 1.0 §3.1 WFC Unique Att Spec): the strict lane
+        (recover=False, the default) rejects a repeated attribute
+        name with ParseError ("Attribute NAME redefined", like
+        libxml2); with recover=True the duplicate is dropped (first
+        wins) and a RECOVER diagnostic is recorded.
+
         Perf opt-outs (libleptris 1.9.273+): with
         ``skip_dup_detection=True`` duplicate attributes are
         admitted silently (first still wins for queries; no

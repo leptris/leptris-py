@@ -3,7 +3,7 @@
 import pytest
 
 from leptris import Document
-from leptris.error import LeptrisError
+from leptris.error import LeptrisError, ParseError
 
 
 
@@ -58,13 +58,23 @@ class TestDeclarationReads:
 
 
 class TestParseDiagnostics:
+    def test_duplicate_attribute_is_fatal_on_the_strict_lane(self):
+        # engine 1.10.27 (leptris/leptris#2545): XML 1.0 §3.1 WFC
+        # Unique Att Spec — the strict lane rejects a repeated
+        # attribute name like libxml2 ("Attribute a redefined").
+        with pytest.raises(ParseError, match="Attribute a redefined"):
+            Document.parse('<r a="1" a="2"><c/></r>')
+
     def test_duplicate_attribute_records_recover_diag(self):
+        # engine 1.10.27: under recover the duplicate is dropped
+        # (first wins) and the RECOVER diagnostic is recorded.
         from leptris.document import ParseDiagnostic
-        doc = Document.parse('<r a="1" a="2"><c/></r>')
-        (diag,) = doc.parse_diagnostics
-        assert isinstance(diag, ParseDiagnostic)
-        assert diag.kind == "RECOVER"
-        assert "a" in diag.message and "redefin" in diag.message.lower()
+        with Document.parse('<r a="1" a="2"><c/></r>', recover=True) as doc:
+            (diag,) = doc.parse_diagnostics
+            assert isinstance(diag, ParseDiagnostic)
+            assert diag.kind == "RECOVER"
+            assert "a" in diag.message and "redefin" in diag.message.lower()
+            assert doc.root.get("a") == "1"
 
     def test_clean_parse_has_no_diagnostics(self):
         assert Document.parse("<r><c/></r>").parse_diagnostics == []

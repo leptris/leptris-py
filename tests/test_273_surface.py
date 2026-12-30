@@ -1,7 +1,10 @@
 """1.9.273 surface: the plan children snapshot (one-crossing
 child enumeration) and the parse perf opt-outs."""
 
+import pytest
+
 from leptris import Document
+from leptris.error import ParseError
 from leptris.plan import Plan
 
 
@@ -49,8 +52,15 @@ class TestParseOptOuts:
         assert doc.root[0].tag == "c"
         assert doc.root.get("a") == "1"  # first still wins
 
-    def test_default_keeps_the_diag(self):
-        doc = Document.parse('<r a="1" a="2"><c/></r>')
+    def test_default_rejects_duplicates(self):
+        # engine 1.10.27 (leptris/leptris#2545): the strict lane
+        # rejects a repeated attribute name (XML 1.0 §3.1 WFC
+        # Unique Att Spec, libxml2's "Attribute a redefined").
+        with pytest.raises(ParseError, match="Attribute a redefined"):
+            Document.parse('<r a="1" a="2"><c/></r>')
+
+    def test_recover_lane_keeps_the_diag(self):
+        doc = Document.parse('<r a="1" a="2"><c/></r>', recover=True)
         assert [d.kind for d in doc.parse_diagnostics] == ["RECOVER"]
 
     def test_skip_source_positions_parses_clean(self):
