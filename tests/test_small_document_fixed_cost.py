@@ -13,12 +13,15 @@ Two falsifiable gates:
 * the one-dispatch lane never touches the cffi buffer/cast seam —
   deterministic: the cold path's ``ffi.from_buffer`` / ``ffi.cast``
   raise here, so a regression back to the cold path fails loudly;
-* CPU-time ratio — ``Document.parse`` / ``tostring`` cost at most K
-  times the raw accelerator call on the same input. Both sides scale
-  with the host (throttled or not), so the ratio is machine-
-  independent; samples interleave and min-of-N wins.
+* CPU-time ratio — ``Document.parse`` / ``fromstring`` / ``tostring``
+  cost at most K times the raw accelerator call on the same input.
+  Both sides scale with the host (throttled or not), so the ratio is
+  machine-independent; samples interleave and min-of-N wins.
 
-Pre-fix ratios on the development box: parse 7.3x, tostring 2.7x.
+Ratios on the development box: pre-fix parse 7.3x, tostring 2.7x;
+after #449 parse 2.2x, fromstring 2.7x, tostring 1.3x; after #469
+(C-side Document wrapper, combined close, serialize_elem_obj, api
+fast lanes) parse ~1.6x, fromstring ~1.7x, tostring ~1.2x.
 """
 import sys
 import time
@@ -50,8 +53,9 @@ SMALL = (
 )
 SMALL_BYTES = SMALL.encode("utf-8")
 
-PARSE_RATIO_BOUND = 4.0
-TOSTRING_RATIO_BOUND = 2.0
+PARSE_RATIO_BOUND = 2.5
+FROMSTRING_RATIO_BOUND = 3.0
+TOSTRING_RATIO_BOUND = 1.6
 
 
 # process_time is the CPU clock on POSIX; on Windows GetProcessTimes is
@@ -119,6 +123,37 @@ class TestFastLaneStaysOffTheCffiSeam:
         assert document.root.tag == "config"
         assert leptris.tostring(document.root).startswith(b"<config>")
 
+    def test_parse_builds_the_exact_document_and_runs_del(self):
+        # The C-side wrapper builder fills the same slots as _from_parts
+        # and close() is idempotent via __del__ (leptris-py#469).
+        document = Document.parse(SMALL)
+        assert type(document) is Document
+        assert document._buffer is not None
+        document.close()
+        assert document.closed
+        document.close()
+        assert document.closed
+
+    def test_subclass_parse_still_takes_the_python_factory(self):
+        class _SubDocument(Document):
+            pass
+
+        document = _SubDocument.parse(SMALL)
+        assert type(document) is _SubDocument
+        assert document.root.tag == "config"
+        document.close()
+
+    def test_tostring_on_a_closed_document_raises(self):
+        from leptris.error import LeptrisError
+
+        document = Document.parse(SMALL)
+        root = document.root
+        document.close()
+        with pytest.raises(LeptrisError):
+            leptris.tostring(root)
+        with pytest.raises(LeptrisError):
+            leptris.tostring(document)
+
 
 class TestBindingOverheadRatio:
     def test_parse_costs_at_most_k_times_the_engine_call(self):
@@ -131,6 +166,19 @@ class TestBindingOverheadRatio:
             f"Document.parse {parse_best:.0f} ns vs raw accelerator "
             f"{raw_best:.0f} ns — binding overhead {parse_best / raw_best:.2f}x "
             f"exceeds {PARSE_RATIO_BOUND}x"
+        )
+
+    def test_fromstring_costs_at_most_k_times_the_engine_call(self):
+        fromstring_best, raw_best = _interleaved_best(
+            [lambda: leptris.fromstring(SMALL), _raw_parse_and_close]
+        )
+        if raw_best == 0:
+            pytest.skip("the engine call reads as 0 ns — clock too coarse on this host")
+        assert fromstring_best / raw_best < FROMSTRING_RATIO_BOUND, (
+            f"fromstring {fromstring_best:.0f} ns vs raw accelerator "
+            f"{raw_best:.0f} ns — binding overhead "
+            f"{fromstring_best / raw_best:.2f}x exceeds "
+            f"{FROMSTRING_RATIO_BOUND}x"
         )
 
     def test_tostring_costs_at_most_k_times_the_engine_call(self):

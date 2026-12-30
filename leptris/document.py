@@ -46,6 +46,12 @@ from .error import LeptrisError, ParseError, status_message
 # deferral stays, but it happens once per process.
 _ACCEL = None
 _ACCEL_RESOLVED = False
+# Bound accelerator entry points resolved once with _ACCEL (module
+# attribute lookups and the classmethod seam dropped from the
+# per-document fast paths, leptris-py#469).
+_PARSE_DOCUMENT = None
+_DOCUMENT_ROOT = None
+_FFI_NULL = _ffi.ffi.NULL
 
 
 def _check_strict_namespaces(accel, address):
@@ -70,8 +76,21 @@ def _check_strict_namespaces(accel, address):
     raise ParseError(detail)
 
 
+def _make_document(cls, address, registry, buffer=None):
+    """Construct a Document around an engine-produced tree
+    (leptris-py#469): the plain-function body of ``Document._from_parts``
+    so the accelerator can call it directly by reference."""
+    doc = cls.__new__(cls)
+    doc._ptr = _FFI_NULL
+    doc._freed = False
+    doc._accel_registry = registry
+    doc._raw_addr = address
+    doc._buffer = buffer
+    return doc
+
+
 def _resolve_accel():
-    global _ACCEL, _ACCEL_RESOLVED
+    global _ACCEL, _ACCEL_RESOLVED, _PARSE_DOCUMENT, _DOCUMENT_ROOT
     _ACCEL_RESOLVED = True
     try:
         from .element import _accel
@@ -79,6 +98,9 @@ def _resolve_accel():
         _ACCEL = None
     else:
         _ACCEL = _accel
+        _accel.set_document_factory(_make_document, Document, _FFI_NULL)
+        _PARSE_DOCUMENT = _accel.parse_document
+        _DOCUMENT_ROOT = _accel.document_root
     return _ACCEL
 
 
@@ -263,18 +285,10 @@ class Document:
         _accel.clear_iter_cache(self)
         return _make(installed[0], self)
 
-    @classmethod
-    def _from_parts(cls, address, registry, buffer=None):
-        doc = cls.__new__(cls)
-        doc._ptr = _ffi.ffi.NULL
-        doc._freed = False
-        doc._accel_registry = registry
-        doc._raw_addr = address
-        # In-place parses retain pointers into the input buffer until
-        # document_free; the view (which owns the bytearray) must
-        # outlive the document. Dropped in close(), after the free.
-        doc._buffer = buffer
-        return doc
+    # In-place parses retain pointers into the input buffer until
+    # document_free; the view (which owns the bytearray) must outlive
+    # the document. Dropped in close(), after the free.
+    _from_parts = classmethod(_make_document)
 
     @classmethod
     def parse(
@@ -321,19 +335,25 @@ class Document:
         # whose error the cold path reports — or retries through
         # encoding auto-detection).
         if type(xml) is str or isinstance(xml, (bytes, bytearray)):
-            if _ACCEL is None and not _ACCEL_RESOLVED:
-                _resolve_accel()
-            accel = _ACCEL
-            if accel is not None:
-                doc = accel.parse_document(
-                    xml,
-                    recover,
-                    (1 if remove_blank_text else 0)
-                    | (2 if attribute_defaults else 0)
-                    | (8 if skip_dup_detection else 0)
-                    | (16 if skip_source_positions else 0),
-                    cls,
-                )
+            parse_document = _PARSE_DOCUMENT
+            if parse_document is None:
+                if not _ACCEL_RESOLVED:
+                    _resolve_accel()
+                parse_document = _PARSE_DOCUMENT
+            if parse_document is not None:
+                if (recover or attribute_defaults or remove_blank_text
+                        or skip_dup_detection or skip_source_positions):
+                    doc = parse_document(
+                        xml,
+                        recover,
+                        (1 if remove_blank_text else 0)
+                        | (2 if attribute_defaults else 0)
+                        | (8 if skip_dup_detection else 0)
+                        | (16 if skip_source_positions else 0),
+                        cls,
+                    )
+                else:
+                    doc = parse_document(xml, False, 0, cls)
                 if doc is not None:
                     return doc
         if isinstance(xml, str):
@@ -421,10 +441,13 @@ class Document:
     def root(self) -> Optional["Element"]:
         if self._freed:
             raise LeptrisError("operation on a closed document")
-        if _ACCEL is None and not _ACCEL_RESOLVED:
-            _resolve_accel()
+        document_root = _DOCUMENT_ROOT
+        if document_root is None:
+            if not _ACCEL_RESOLVED:
+                _resolve_accel()
+            document_root = _DOCUMENT_ROOT
 
-        return _ACCEL.document_root(self._raw_addr, self)
+        return document_root(self._raw_addr, self)
 
     def getroot(self) -> Optional["Element"]:
         return self.root
@@ -710,15 +733,17 @@ class Document:
 
     def close(self) -> None:
         if not self._freed:
-            if _ACCEL is None and not _ACCEL_RESOLVED:
-                _resolve_accel()
+            accel = _ACCEL
+            if accel is None:
+                if not _ACCEL_RESOLVED:
+                    _resolve_accel()
+                accel = _ACCEL
             registry = getattr(self, "_accel_registry", None)
-            if registry is not None:
-                _ACCEL.invalidate(registry)
-            _ACCEL.close_document(self._raw_addr)
+            if accel is not None:
+                accel.release_document(self._raw_addr, registry)
             self._accel_iter_cache = None
             self._freed = True
-            self._ptr = _ffi.ffi.NULL
+            self._ptr = _FFI_NULL
             self._buffer = None
 
     @property
@@ -731,8 +756,6 @@ class Document:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
-    def __del__(self):
-        try:
-            self.close()
-        except Exception:
-            pass
+    # close() is idempotent and never raises; as __del__ it skips the
+    # wrapper frame on every refcount-zero document drop.
+    __del__ = close

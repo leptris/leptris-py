@@ -10,6 +10,13 @@ from .document import Document, serialize_options
 from .element import Element, _accel
 from .error import LeptrisError, ParseError
 
+# Bound accelerator entry points: module attribute lookups off the
+# per-document fast paths (leptris-py#469).
+_SERIALIZE_ELEM = _accel.serialize_elem
+_SERIALIZE_ELEM_OBJ = _accel.serialize_elem_obj
+_SERIALIZE_DOC = _accel.serialize_doc
+_DOCUMENT_ROOT = _accel.document_root
+
 
 def libleptris_version() -> str:
     """Runtime version string of the loaded libleptris."""
@@ -21,7 +28,23 @@ def libleptris_version() -> str:
 
 def fromstring(xml: "str | bytes") -> Element:
     """Parse XML from a str or bytes; returns the root Element."""
-    return Document.parse(xml).getroot()
+    if type(xml) is str or isinstance(xml, (bytes, bytearray)):
+        # One-hop default-options lane: the accelerator parse directly
+        # (no Document.parse classmethod frame), then the root wrap.
+        parse_document = _docmod._PARSE_DOCUMENT
+        if parse_document is None:
+            if not _docmod._ACCEL_RESOLVED:
+                _docmod._resolve_accel()
+            parse_document = _docmod._PARSE_DOCUMENT
+        doc = (parse_document(xml, False, 0, Document)
+               if parse_document is not None else None)
+        if doc is None:
+            doc = Document.parse(xml)
+    else:
+        doc = Document.parse(xml)
+    if type(doc) is Document and not doc._freed:
+        return _DOCUMENT_ROOT(doc._raw_addr, doc)
+    return doc.getroot()
 
 
 XML = fromstring
@@ -77,13 +100,12 @@ def tostring(
         and not indent_html
     ):
         if type(element_or_document) is Element:
-            if not element_or_document.document._freed:
-                data = _accel.serialize_elem(element_or_document._raw, 0, 0)
-                if data is not None:
-                    return data
+            data = _SERIALIZE_ELEM_OBJ(element_or_document, 0, 0)
+            if data is not None:
+                return data
         elif type(element_or_document) is Document:
             if not element_or_document._freed:
-                data = _accel.serialize_doc(element_or_document._raw_addr)
+                data = _SERIALIZE_DOC(element_or_document._raw_addr)
                 if data is not None:
                     return data
     ffi = _ffi.ffi
