@@ -36,11 +36,7 @@ platforms = [
   "manylinux_2_39_riscv64",
   # musl linux
   "musllinux_1_2_x86_64", "musllinux_1_2_aarch64", "musllinux_1_2_i686",
-  "musllinux_1_2_armv7l",
-  # NOTE: cp39-musllinux_riscv64 is still published on PyPI but the
-  # shared PY_TOPOLOGY has no musllinux_1_2_riscv64 cell yet
-  # (leptris/.github#2 gap, reported) — it returns to this list when the
-  # cell lands.
+  "musllinux_1_2_armv7l", "musllinux_1_2_riscv64",
   # host
   "macosx_universal2",
   "win32", "win_amd64", "win_arm64",
