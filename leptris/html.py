@@ -68,6 +68,17 @@ def document(html: "str | bytes", *, mode: str = "html4") -> Document:
 
 def fromstring(html: "str | bytes", *, mode: str = "html4"):
     """Parse HTML; returns the first element of the fragment."""
+    if mode in _PARSE and _accel is not None:
+        from . import document as _docmod
+
+        if not _docmod._ACCEL_RESOLVED:
+            _docmod._resolve_accel()
+        # #2604: one accelerator call for parse + root wrap.
+        root = _accel.html_fromstring(
+            html, 1 if mode == "whatwg" else 0, Document
+        )
+        if root is not None:
+            return root
     return document(html, mode=mode).getroot()
 
 

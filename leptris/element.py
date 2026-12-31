@@ -668,6 +668,11 @@ _BIND_NAMES = (
     "leptris_text_node_create",
     "leptris_text_node_set_content",
     "leptris_cdata_node_set_content",
+    "leptris_parse_html4_string",
+    "leptris_parse_html_string",
+    "leptris_element_serialize_ext_sized",
+    "leptris_document_serialize_ext_sized",
+    "leptris_document_serialize_html",
 )
 _accel.bind(
     [

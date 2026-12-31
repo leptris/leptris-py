@@ -253,3 +253,29 @@ def test_html_generate_whatwg_mode_document():
     doc = html.document("<ul><li>x</li></ul>", mode="whatwg")
     out = html.generate(doc)
     assert "<li>x</li>" in out
+
+
+# #2604: the accelerator HTML fast lanes (html_fromstring +
+# serialize_elem_html_obj / serialize_doc_html) must match the cffi
+# reference path byte for byte.
+def test_html_fast_lane_matches_cffi_path(monkeypatch):
+    from leptris import api
+    data = (
+        '<!DOCTYPE html><html><head><meta charset="utf-8">'
+        "<title>t</title></head><body><table><tr><td>a &amp; b</td>"
+        "</tr></table><br></body></html>"
+    )
+    el = html.fromstring(data)
+    doc = el.document
+    fast_el = api.tostring(el, method="html", encoding="unicode")
+    fast_pretty = api.tostring(
+        el, method="html", encoding="unicode", pretty_print=True
+    )
+    fast_doc = api.tostring(doc, method="html", encoding="unicode")
+    monkeypatch.setattr(api, "_accel", None)
+    assert api.tostring(el, method="html", encoding="unicode") == fast_el
+    assert (
+        api.tostring(el, method="html", encoding="unicode", pretty_print=True)
+        == fast_pretty
+    )
+    assert api.tostring(doc, method="html", encoding="unicode") == fast_doc
