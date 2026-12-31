@@ -1,418 +1,46 @@
-# PyPI release path for leptris. Trusted publishing (no stored
-# credentials): configure on pypi.org → project leptris → Settings →
-# Trusted Publisher → owner leptris, repository leptris-py, workflow
-# .github/workflows/release.yml, no environment.
+# The leptris-py release train (leptris/.github issue #2): the shared
+# org python-wheel-release workflow owns the plan (leptris-runtime.toml
+# SSOT), the sdist + install self-test, every wheel cell through
+# pypa/cibuildwheel at the pinned version, the packaging-doctrine +
+# platform-completeness gate, the v<package_version> tag, the GitHub
+# release with the wheel + sdist assets, and the PyPI Trusted Publishing
+# upload. Contract: docs/runtime-native-release.md in leptris/.github.
 #
-# Triggers:
-#   - workflow_dispatch (manual: ships the version in pyproject.toml)
-#   - workflow_call from leptris/leptris's release flow (publish: true),
-#     which is how every libleptris release also ships the wheel.
-#
-# NOTE: github.event_name propagates from the CALLER through
-# workflow_call — the release tag job runs on pull_request closed —
-# so gates key on inputs.publish, never on event_name == 'workflow_call'.
-
-name: Build and publish leptris
+# PyPI Trusted Publisher registration (project leptris -> Settings ->
+# Trusted Publisher): owner leptris, repository leptris-py, workflow
+# filename release.yml (this CALLER), environment pypi (the shared
+# publish job runs in `environment: pypi`). The upload step runs in the
+# called workflow; GitHub mints THIS repo's OIDC identity for a
+# workflow_call, so the caller's registration is the one that matches.
+# PyPI's reusable-workflow caveat (warehouse#11096) has a documented
+# fallback: if the upload is rejected on the job_workflow_ref claim, add
+# `pypi_upload: false` below and a caller-side `pypi-publish` job
+# (docs/runtime-native-release.md §5.1.1) that uploads the
+# python-publish-set artifact from this file.
+name: release
 
 on:
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      publish:
-        description: 'Publish the wheel to PyPI (trusted publisher)'
-        type: boolean
-        default: false
-  # Auto-release: a version bump landing on main (the engine-sync
-  # ride PR merge) IS the release decision — build and publish.
-  # Publish gates on inputs.publish elsewhere, so the push path
-  # sets it through the environment expression below.
+  # auto-release: a version bump landing on main IS the decision
   push:
     branches: [main]
-    paths: ['pyproject.toml', 'libleptris-version.txt']
+    paths: ['pyproject.toml', 'leptris-runtime.toml']
 
-# Serialize per ref: a double dispatch must never run CONCURRENTLY
-# (racing 23-job builds and duplicate PyPI uploads), but an in-flight
-# publish is never cancelled — the duplicate queues behind it
+# ONE global release group, cancel-in-progress: false — a duplicate
+# queues behind an in-flight publish instead of cancelling it.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 permissions:
+  contents: write
   id-token: write
+  actions: read
 
 jobs:
-  test:
-    name: leptris tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      # SELF-CHECKOUT: as a workflow_call the default checkout is the
-      # CALLER's repo (leptris/leptris) — where neither the binding
-      # sources nor libleptris-version.txt exist (the wheel job died
-      # on `cat: libleptris-version.txt: No such file or directory`).
-      # Always check out THIS repository.
-      - uses: actions/checkout@v4
-        with:
-          repository: leptris/leptris-py
-          ref: main
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.x"
-
-      - name: Build libleptris from the pinned release tarball
-        shell: bash
-        run: |
-          set -e
-          LIBLEPTRIS_VERSION=$(cat libleptris-version.txt)
-          mkdir -p tmp/libleptris && cd tmp/libleptris
-          # codeload (not api.github.com): the API endpoint is
-          # unauthenticated-rate-limited and 403s on shared runners.
-          curl -sL "https://codeload.github.com/leptris/leptris/tar.gz/refs/tags/v${LIBLEPTRIS_VERSION}" | tar xz --strip-components=1
-          cmake -B build -S . \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLEPTRIS_BUILD_SHARED=ON -DLEPTRIS_BUILD_STATIC=OFF \
-            -DBUILD_TESTING=OFF -DLEPTRIS_BUILD_CLI=OFF \
-            -DLEPTRIS_BUILD_BENCHMARKS=OFF \
-            -DLEPTRIS_ENABLE_UTF8PROC=OFF -DLEPTRIS_ENABLE_ICONV=OFF
-          cmake --build build --config Release
-          LIB=$(find build -type f -o -type l 2>/dev/null | grep -iE '(lib)?leptris\.(dylib|so|dll)$' | head -1)
-          # _ffi.py's loader dlopens the FILE named by LEPTRIS_LIB_PATH.
-          echo "LEPTRIS_LIB_PATH=$PWD/$LIB" >> "$GITHUB_ENV"
-
-      - name: Run the test suite
-        shell: bash
-        run: |
-          python -m pip install pytest cffi setuptools
-          python setup.py build_ext --inplace
-          python -m pytest tests/ -q
-        env:
-          LEPTRIS_LIB_PATH: ${{ env.LEPTRIS_LIB_PATH }}
-
-  build:
-    needs: test
-    runs-on: ${{ matrix.os }}
-    # Opt-in experimental legs may set allow_fail: true to report
-    # without failing the run or blocking publish
-    continue-on-error: ${{ matrix.allow_fail == true }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            cibw: "cp39-manylinux_x86_64"
-            engine_json: "docker"
-            dist: manylinux-x86_64
-            sdist: true
-          - os: ubuntu-24.04-arm
-            cibw: "cp39-manylinux_aarch64"
-            engine_json: "docker"
-            dist: manylinux-aarch64
-          - os: ubuntu-latest
-            cibw: "cp39-musllinux_x86_64"
-            engine_json: "docker"
-            dist: musllinux-x86_64
-          - os: ubuntu-24.04-arm
-            cibw: "cp39-musllinux_aarch64"
-            engine_json: "docker"
-            dist: musllinux-aarch64
-          - os: ubuntu-latest
-            cibw: "cp39-manylinux_i686"
-            dist: manylinux-i686
-            archs_linux: "i686"
-            # engine #1174 landed the ILP32 layout pins — leg went
-            # green (and required) with the 1.9.199 pin
-            # The image tag is PINNED explicitly and FULLY
-            # QUALIFIED: cibuildwheel's default (2026.03.20-1) was
-            # pruned from quay (the 1.9.429 ride died on "No such
-            # image", leptris-py#370) and bare names resolve to
-            # Docker Hub. The PODMAN engine: cibuildwheel's docker
-            # probe fails on the runners for every quay tag while
-            # plain host-side pulls succeed - podman bypasses the
-            # docker pull path entirely.
-            image_linux: "quay.io/pypa/manylinux_2_28_i686:2026.11.14-1"
-            engine_json: "podman"
-            # manylinux2014 tag: the 2_28 image's AUDITWHEEL_PLAT
-            # emits manylinux_2_28 tags; the engine only needs glibc
-            # 2.12 symbols, so the 2_17 (manylinux2014) policy is
-            # compatible — point auditwheel's default at it to match
-            # the supported wheel matrix (the wheel carries the
-            # manylinux2014_i686.manylinux_2_17_i686 tags).
-            cibw_env: "AUDITWHEEL_PLAT=manylinux2014_i686"
-
-          - os: ubuntu-latest
-            cibw: "cp39-musllinux_i686"
-            engine_json: "docker"
-            dist: musllinux-i686
-            archs_linux: "i686"
-            # engine #1174 landed the ILP32 layout pins — leg green
-            # across the 1.9.278 matrix
-          - os: ubuntu-latest
-            cibw: "cp39-musllinux_armv7l"
-            engine_json: "podman"
-            dist: musllinux-armv7l
-            archs_linux: "armv7l"
-            # engine #1174 landed the 32-bit layout pins — leg green
-            # across the 1.9.278 matrix. PODMAN: the docker probe
-            # fails on the runners for the emulated armv7l pulls too
-            # (leptris-py#370).
-            image_linux: "quay.io/pypa/musllinux_1_2_armv7l:2026.03.20-1"
-          - os: ubuntu-latest
-            cibw: "cp39-manylinux_armv7l"
-            engine_json: "podman"
-            dist: manylinux-armv7l
-            archs_linux: "armv7l"
-            # PODMAN: the docker probe fails on the runners for the
-            # emulated armv7l pulls too (leptris-py#370); the tag is
-            # verified single-arch arm/v7 and pulls locally.
-            image_linux: "quay.io/pypa/manylinux_2_31_armv7l:2026.03.20-1"
-            # manylinux2014 tag: pypa publishes no manylinux2014
-            # armv7l image (manylinux_2_31 is the oldest). The 2_31
-            # image's glibc re-versioned pow/log/exp to GLIBC_2.29;
-            # LEPTRIS_GLIBC217_MATH=1 re-links those three calls to
-            # the GLIBC_2.4 symbols a glibc 2.17 toolchain binds
-            # (scripts/compat_glibc217_math.c), so the auditwheel
-            # default policy pointed at manylinux2014 passes (the
-            # wheel carries the manylinux2014_armv7l.manylinux_2_17_armv7l tags).
-            before_all_linux: "LEPTRIS_GLIBC217_MATH=1 bash scripts/vendor_libleptris.sh"
-            cibw_env: "AUDITWHEEL_PLAT=manylinux2014_armv7l"
-          - os: ubuntu-latest
-            cibw: "cp39-manylinux_ppc64le"
-            # PODMAN + binfmt: the docker-emulated legs froze twice
-            # at 4h42m/7h20m inside "Build wheels" on the 1.9.430.0
-            # publish (leptris-py#370) - the QEMU-tier docker path
-            # wedges on the current runner images. Podman with the
-            # host binfmt handlers registered (the armv7l fix) is
-            # the proven emulated path: the i686 and armv7l podman
-            # legs sail through the same runner images.
-            engine_json: "podman"
-            dist: manylinux-ppc64le
-            archs_linux: "ppc64le"
-          - os: ubuntu-latest
-            cibw: "cp39-manylinux_s390x"
-            # PODMAN + binfmt: the docker-emulated legs froze twice
-            # at 4h42m/7h20m inside "Build wheels" on the 1.9.430.0
-            # publish (leptris-py#370) - the QEMU-tier docker path
-            # wedges on the current runner images. Podman with the
-            # host binfmt handlers registered (the armv7l fix) is
-            # the proven emulated path: the i686 and armv7l podman
-            # legs sail through the same runner images.
-            engine_json: "podman"
-            dist: manylinux-s390x
-            archs_linux: "s390x"
-          - os: ubuntu-latest
-            cibw: "cp39-manylinux_riscv64"
-            # PODMAN + binfmt: the docker-emulated legs froze twice
-            # at 4h42m/7h20m inside "Build wheels" on the 1.9.430.0
-            # publish (leptris-py#370) - the QEMU-tier docker path
-            # wedges on the current runner images. Podman with the
-            # host binfmt handlers registered (the armv7l fix) is
-            # the proven emulated path: the i686 and armv7l podman
-            # legs sail through the same runner images.
-            engine_json: "podman"
-            dist: manylinux-riscv64
-            archs_linux: "riscv64"
-            # leptris-py#346's pattern: emulated leg, validated on the
-            # next train
-          - os: ubuntu-latest
-            cibw: "cp39-musllinux_riscv64"
-            # PODMAN + binfmt (leptris-py#370, see the manylinux
-            # riscv64 entry above)
-            engine_json: "podman"
-            dist: musllinux-riscv64
-            archs_linux: "riscv64"
-          - os: windows-latest
-            cibw: "cp39-win32"
-            engine_json: "docker"
-            dist: win-x86
-            archs_win: "x86"
-            # required with the 1.9.280 pin: the vendored DLL builds
-            # with -A Win32, the ILP32 layout pins are in (#1174), and
-            # the rootmap generation bump links on MSVC x86
-            # (leptris/leptris#1456) — the FIRST win32 wheel ships
-          - os: macos-latest
-            cibw: "cp39-macosx*"
-            engine_json: "docker"
-            dist: macos-universal
-            archs: "universal2"
-          - os: windows-latest
-            cibw: "cp39-win_amd64"
-            engine_json: "docker"
-            dist: win-amd64
-            archs_win: "AMD64"
-          - os: windows-latest
-            cibw: "cp39-win_arm64"
-            engine_json: "docker"
-            dist: win-arm64
-            archs_win: "ARM64"
-          - os: ubuntu-latest
-            cibw: "cp314t-manylinux_x86_64"
-            dist: ft-manylinux-x86_64
-            enable: "cpython-freethreading"
-          - os: ubuntu-24.04-arm
-            cibw: "cp314t-manylinux_aarch64"
-            dist: ft-manylinux-aarch64
-            enable: "cpython-freethreading"
-          - os: ubuntu-latest
-            cibw: "cp314t-musllinux_x86_64"
-            dist: ft-musllinux-x86_64
-            enable: "cpython-freethreading"
-          - os: ubuntu-24.04-arm
-            cibw: "cp314t-musllinux_aarch64"
-            dist: ft-musllinux-aarch64
-            enable: "cpython-freethreading"
-          - os: macos-latest
-            cibw: "cp314t-macosx*"
-            archs: "universal2"
-            dist: ft-macos-universal
-            enable: "cpython-freethreading"
-          - os: windows-latest
-            cibw: "cp314t-win_amd64"
-            dist: ft-win-amd64
-            archs_win: "AMD64"
-            enable: "cpython-freethreading"
-          - os: windows-latest
-            cibw: "cp314t-win_arm64"
-            dist: ft-win-arm64
-            archs_win: "ARM64"
-            enable: "cpython-freethreading"
-    steps:
-      # SELF-CHECKOUT: as a workflow_call the default checkout is the
-      # CALLER's repo (leptris/leptris) — where neither the binding
-      # sources nor libleptris-version.txt exist (the wheel job died
-      # on `cat: libleptris-version.txt: No such file or directory`).
-      # Always check out THIS repository.
-      - uses: actions/checkout@v4
-        with:
-          repository: leptris/leptris-py
-          ref: main
-
-      # cross-arch Linux legs (i686/armv7l/ppc64le/s390x/riscv64) build in
-      # emulated containers; native legs are unaffected
-      - name: Install podman (the podman-engine leg)
-        if: matrix.os == 'ubuntu-latest' && matrix.engine_json != ''
-        run: sudo apt-get update && sudo apt-get install -y podman
-
-      - name: Set up QEMU
-        # The emulated podman legs need the binfmt_misc handlers
-        # registered on the HOST: podman/crun execs foreign ELF
-        # through binfmt_misc exactly like docker, and without the
-        # arm handler the armv7l container entrypoint dies with
-        # "Exec format error" (leptris-py#370). 386 stays excluded
-        # (the :latest handler broke the daemon's linux/386
-        # resolution once; the i686 legs run natively anyway).
-        if: matrix.os == 'ubuntu-latest' && contains('armv7l ppc64le s390x riscv64', matrix.archs_linux)
-        uses: docker/setup-qemu-action@v3
-        with:
-          # 386 EXCLUDED: the i686 legs run NATIVELY on the amd64
-          # runner (no emulation), and the unpinned tonistiigi/binfmt
-          # :latest image's fresh 386 handler broke the daemon's
-          # linux/386 platform resolution — every i686 wheel pull
-          # failed "No such image" starting 2026-11-19 (the 1.9.429
-          # ride; 1.9.428 built fine the day before).
-          platforms: arm,arm64,ppc64le,riscv64,s390x
-
-      - uses: actions/setup-python@v5
-        if: matrix.os != 'ubuntu-latest' || matrix.archs_linux != 'i686'
-        with:
-          python-version: "3.x"
-
-      - name: Build sdist
-        if: matrix.sdist
-        run: |
-          python -m pip install --upgrade build
-          # The sdist bundles the pinned ENGINE SOURCE; binaries are
-          # never included (MANIFEST prunes _vendor + vendor builds).
-          bash scripts/prepare_sdist_vendor.sh
-          rm -rf leptris/_vendor
-          python -m build --sdist --outdir wheelhouse
-
-      - name: Build wheels (cibuildwheel)
-        uses: pypa/cibuildwheel@v3.4.1
-        env:
-          CIBW_BUILD: ${{ matrix.cibw }}
-          CIBW_ARCHS_MACOS: ${{ matrix.archs }}
-          CIBW_ARCHS_WINDOWS: ${{ matrix.archs_win }}
-          CIBW_ARCHS_LINUX: ${{ matrix.archs_linux }}
-          CIBW_MANYLINUX_I686_IMAGE: ${{ matrix.image_linux }}
-          CIBW_PODMAN_MANYLINUX_I686_IMAGE: ${{ matrix.image_linux }}
-          CIBW_CONTAINER_ENGINE: "${{ matrix.engine_json || 'docker' }}"
-          CIBW_ENABLE: ${{ matrix.enable }}
-          CIBW_BEFORE_ALL_LINUX: ${{ matrix.before_all_linux || 'bash scripts/vendor_libleptris.sh' }}
-          CIBW_BEFORE_ALL_MACOS: "bash scripts/vendor_libleptris.sh"
-          CIBW_BEFORE_ALL_WINDOWS: "bash scripts/vendor_libleptris.sh"
-          CIBW_ENVIRONMENT: ${{ matrix.cibw_env }}
-          # The FULL suite runs on every wheel platform (including
-          # the qemu legs — 492 tests, ~2s native): wheel_smoke.py
-          # stays the zero-dependency import-level check for local
-          # debugging, but release wheels prove the whole binding.
-          CIBW_TEST_REQUIRES: "pytest"
-          CIBW_TEST_COMMAND: "pytest {project}/tests/ -q"
-        with:
-          output-dir: wheelhouse
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: leptris-dist-${{ matrix.dist }}
-          path: wheelhouse/*
-
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    if: inputs.publish == true || github.event_name == 'workflow_dispatch' || github.event_name == 'push'
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: leptris-dist-*
-          merge-multiple: true
-          path: dist/
-
-      - name: Verify artifacts bundle the engine (binary + source)
-        run: |
-          python - << 'PY'
-          import glob, json, sys, tarfile, urllib.request, zipfile
-
-          # never race a duplicate publish: if this exact version is
-          # already live, the run that put it there won — fail here
-          # with the reason instead of confusing 400s per file.
-          # (publish never checks out the repo — read the version
-          # from the artifacts it is about to upload)
-          wheel_name = sorted(glob.glob("dist/*.whl"))[0]
-          version = wheel_name.split("/")[1].split("-")[1]
-          live = json.load(
-              urllib.request.urlopen("https://pypi.org/pypi/leptris/json")
-          )["releases"]
-          if version in live:
-              sys.exit(
-                  f"version {version} is already on PyPI — another "
-                  "release run published it; bump the version instead"
-              )
-
-          wheels = sorted(glob.glob("dist/*.whl"))
-          sdists = sorted(glob.glob("dist/*.tar.gz"))
-          assert wheels and sdists, f"missing artifacts: {len(wheels)} wheels, {len(sdists)} sdists"
-          for w in wheels:
-              names = zipfile.ZipFile(w).namelist()
-              assert any(n.endswith((".so", ".dylib", ".dll")) and "_vendor/" in n for n in names), f"{w}: no vendored engine binary"
-              assert any(n.endswith("_vendor/engine/CMakeLists.txt") for n in names), f"{w}: no vendored engine source"
-              assert any(n.endswith("_vendor/README.md") for n in names), f"{w}: no vendored rebuild notes"
-          for s in sdists:
-              names = tarfile.open(s).getnames()
-              assert any(n.endswith("vendor/libleptris/CMakeLists.txt") for n in names), f"{s}: no engine source for build-on-install"
-          print(f"artifact doctrine OK: {len(wheels)} wheels, {len(sdists)} sdist")
-          PY
-
-      - name: Publish to PyPI (trusted publisher)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          # #442: the 1.10.14.0 upload stopped at PyPI's project-size
-          # cap after 7 of 24 files landed. A resumed run must upload
-          # the remaining files, not fail on the ones already there
-          # (PyPI keys files by name; a name that exists is already
-          # published, never re-uploaded).
-          skip-existing: true
+  release:
+    uses: leptris/.github/.github/workflows/python-wheel-release.yml@main
+    with:
+      ref: ''
+      publish: true
+    secrets: inherit
