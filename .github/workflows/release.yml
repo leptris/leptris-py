@@ -44,3 +44,13 @@ jobs:
       ref: ''
       publish: true
     secrets: inherit
+
+  # Release SBOM (#2613): attach the CycloneDX 1.5 SBOM to the GitHub
+  # release after the shared python-wheel-release train finishes
+  # (tag = its `tag` output, v<package_version>).
+  sbom:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    uses: ./.github/workflows/sbom.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
