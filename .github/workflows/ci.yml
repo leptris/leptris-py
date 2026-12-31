@@ -63,7 +63,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          LIBLEPTRIS_VERSION=$(cat libleptris-version.txt)
+          LIBLEPTRIS_VERSION=$(bash scripts/engine_version.sh)
           mkdir -p tmp/libleptris && cd tmp/libleptris
           curl -sL "https://codeload.github.com/leptris/leptris/tar.gz/refs/tags/v${LIBLEPTRIS_VERSION}" | tar xz --strip-components=1
           cmake -B build -S . \
@@ -104,7 +104,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          LIBLEPTRIS_VERSION=$(cat libleptris-version.txt)
+          LIBLEPTRIS_VERSION=$(bash scripts/engine_version.sh)
           mkdir -p tmp/libleptris && cd tmp/libleptris
           curl -sL "https://codeload.github.com/leptris/leptris/tar.gz/refs/tags/v${LIBLEPTRIS_VERSION}" | tar xz --strip-components=1
           cmake -B build -S . \
@@ -141,7 +141,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          LIBLEPTRIS_VERSION=$(cat libleptris-version.txt)
+          LIBLEPTRIS_VERSION=$(bash scripts/engine_version.sh)
           mkdir -p tmp/libleptris && cd tmp/libleptris
           curl -sL "https://codeload.github.com/leptris/leptris/tar.gz/refs/tags/v${LIBLEPTRIS_VERSION}" | tar xz --strip-components=1
           cmake -B build -S . \
@@ -182,7 +182,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          LIBLEPTRIS_VERSION=$(cat libleptris-version.txt)
+          LIBLEPTRIS_VERSION=$(bash scripts/engine_version.sh)
           mkdir -p tmp/libleptris && cd tmp/libleptris
           curl -sL "https://api.github.com/repos/leptris/leptris/tarball/v${LIBLEPTRIS_VERSION}" | tar xz --strip-components=1
           cmake -B build -S . \
@@ -204,7 +204,7 @@ jobs:
       - name: FFI mirror drift gate
         shell: bash
         run: |
-          LIBLEPTRIS_VERSION=$(cat libleptris-version.txt)
+          LIBLEPTRIS_VERSION=$(bash scripts/engine_version.sh)
           python scripts/check_ffi_mirrors.py tmp/libleptris
 
       - name: Install and test the binding
@@ -284,7 +284,7 @@ jobs:
         shell: msys2 {0}
         run: |
           set -e
-          LIBLEPTRIS_VERSION=$(cat libleptris-version.txt)
+          LIBLEPTRIS_VERSION=$(bash scripts/engine_version.sh)
           mkdir -p tmp/libleptris && cd tmp/libleptris
           curl -sL "https://codeload.github.com/leptris/leptris/tar.gz/refs/tags/v${LIBLEPTRIS_VERSION}" | tar xz --strip-components=1
           # Same config the wheel's vendor script uses, minus the

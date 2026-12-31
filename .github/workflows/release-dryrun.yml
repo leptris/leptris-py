@@ -1,0 +1,34 @@
+# The release rehearsal lane (leptris/.github issue #2): `publish: false`
+# runs the whole shared matrix — plan, sdist + self-test, every wheel
+# cell, the artifacts gate — with no tag, no GitHub release, no PyPI
+# upload. Fires on every PR that touches the release machinery; can also
+# be dispatched by hand on a branch.
+name: release-dryrun
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - '.github/workflows/wheel-smoke.yml'
+      - 'leptris-runtime.toml'
+      - 'pyproject.toml'
+      - 'setup.py'
+      - 'MANIFEST.in'
+      - 'scripts/**'
+  workflow_dispatch:
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    uses: leptris/.github/.github/workflows/python-wheel-release.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      publish: false
+    secrets: inherit

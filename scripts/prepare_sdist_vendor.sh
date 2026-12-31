@@ -7,11 +7,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=$(cat libleptris-version.txt)
+# The engine pin is the runtime SSOT (leptris-runtime.toml engine_version,
+# else ENGINE_VERSION from the shared workflow plan, else the
+# libleptris-version.txt alias) — never a second literal here.
+VERSION=$(bash scripts/engine_version.sh)
+REPO="${ENGINE_REPO:-leptris/leptris}"
 DEST=vendor/libleptris
 
 rm -rf "$DEST"
 mkdir -p "$DEST"
-curl -sL "https://codeload.github.com/leptris/leptris/tar.gz/refs/tags/v${VERSION}" |
+curl -fsSL "https://codeload.github.com/${REPO}/tar.gz/refs/tags/v${VERSION}" |
     tar xz --strip-components=1 -C "$DEST"
 echo "prepared ${DEST}: libleptris v${VERSION} source"

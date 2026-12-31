@@ -656,7 +656,12 @@ elem_get_attrib(AccelElement *self, void *closure)
         Py_INCREF(self->cached_attrib);
         return self->cached_attrib;
     }
-    PyObject *dict = PyObject_CallNoArgs((PyObject *)ReadOnlyDictType);
+    /* PyObject_CallObject, not PyObject_CallNoArgs: the latter was only
+     * added to the stable ABI (Misc/stable_abi.txt) in Python 3.10, so a
+     * cp39-abi3 wheel calling it fails on a 3.9 host (Windows python3.dll
+     * does not export it; abi3audit --strict flags it). CallObject(func,
+     * NULL) is the same call and has been in the limited API since 3.2. */
+    PyObject *dict = PyObject_CallObject((PyObject *)ReadOnlyDictType, NULL);
     if (dict == NULL)
         return NULL;
     /* C-level insertion bypasses the (blocking) Python-level
