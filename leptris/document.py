@@ -300,6 +300,7 @@ class Document:
         remove_blank_text: bool = False,
         skip_dup_detection: bool = False,
         skip_source_positions: bool = False,
+        strict_wf: bool = False,
     ) -> "Document":
         """Parse XML. With recover=True structural errors keep the
         best-effort tree (XML_PARSE_RECOVER parity, libleptris
@@ -326,7 +327,19 @@ class Document:
         ``skip_dup_detection=True`` duplicates are admitted silently
         (first still wins for queries; no diagnostic). With
         ``skip_source_positions=True`` element source columns degrade
-        to zeros (lines still resolve)."""
+        to zeros (lines still resolve).
+
+        With ``strict_wf=True`` (libleptris 1.10.x, leptris#2607) the
+        C-side strict XML 1.0/1.1 + Namespaces in XML 1.0
+        well-formedness pass runs before every parse lane: unbound
+        element/attribute prefixes, reserved xml/xmlns declarations,
+        duplicate expanded-name attributes (same namespace URI + local
+        name under different prefixes), QName/NCName lexical errors,
+        illegal characters (XML 1.1 restricted characters literal vs
+        character reference) and undeclared entity references raise
+        ParseError — even with recover=True. The pass validates UTF-8
+        input; a document declaring a non-UTF-8 encoding raises
+        ParseError when strict_wf is requested."""
         # One-dispatch fast path: the writable copy, the declaration
         # sniff, the in-place engine parse, the registry and the
         # wrapper all happen in one accelerator call. None back means
@@ -342,14 +355,16 @@ class Document:
                 parse_document = _PARSE_DOCUMENT
             if parse_document is not None:
                 if (recover or attribute_defaults or remove_blank_text
-                        or skip_dup_detection or skip_source_positions):
+                        or skip_dup_detection or skip_source_positions
+                        or strict_wf):
                     doc = parse_document(
                         xml,
                         recover,
                         (1 if remove_blank_text else 0)
                         | (2 if attribute_defaults else 0)
                         | (8 if skip_dup_detection else 0)
-                        | (16 if skip_source_positions else 0),
+                        | (16 if skip_source_positions else 0)
+                        | (512 if strict_wf else 0),
                         cls,
                     )
                 else:
@@ -380,6 +395,12 @@ class Document:
             if match and match.group(1).lower() not in (
                 b"utf-8", b"utf8", b"us-ascii", b"ascii"
             ):
+                if strict_wf:
+                    enc = match.group(1).decode("ascii", "replace")
+                    raise ParseError(
+                        "strict_wf validates UTF-8 input "
+                        f"(document declares encoding {enc})"
+                    )
                 address, registry, status = _accel.parse_with_encoding(
                     bytes(data), recover
                 )
@@ -397,9 +418,10 @@ class Document:
             (1 if remove_blank_text else 0)
             | (2 if attribute_defaults else 0)
             | (8 if skip_dup_detection else 0)
-            | (16 if skip_source_positions else 0),
+            | (16 if skip_source_positions else 0)
+            | (512 if strict_wf else 0),
         )
-        if address is None and not recover:
+        if address is None and not recover and not strict_wf:
             # Non-UTF-8 encodings fail the UTF-8 fast path; retry
             # through the engine's encoding auto-detection (BOM,
             # declaration, heuristic — UTF-16/32 and single-byte
