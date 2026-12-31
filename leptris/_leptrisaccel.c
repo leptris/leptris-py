@@ -206,9 +206,19 @@ static struct {
     void *(*text_node_create)(void *, const char *);
     int (*text_node_set_content)(void *, const char *);
     int (*cdata_node_set_content)(void *, const char *);
+    /* #2604: HTML parse/serialize fast lanes (serialbench html
+     * generation rows: one C dispatch instead of cffi options
+     * new/casts/string/free per call). */
+    void *(*parse_html4_string)(const char *, size_t, int *);
+    void *(*parse_html_string)(const char *, size_t, int *);
+    char *(*element_serialize_ext_sized)(void *, const void *, const void *,
+                                         size_t);
+    char *(*document_serialize_ext_sized)(void *, const void *, const void *,
+                                          size_t);
+    char *(*document_serialize_html)(void *, void *);
 } Fns;
 
-#define FN_COUNT 89
+#define FN_COUNT 94
 
 static int bound = 0;
 static PyObject *LeptrisErrorType = NULL;
@@ -1537,6 +1547,11 @@ accel_bind(PyObject *module, PyObject *args)
     (void **)&Fns.text_node_create,
     (void **)&Fns.text_node_set_content,
     (void **)&Fns.cdata_node_set_content,
+    (void **)&Fns.parse_html4_string,
+    (void **)&Fns.parse_html_string,
+    (void **)&Fns.element_serialize_ext_sized,
+    (void **)&Fns.document_serialize_ext_sized,
+    (void **)&Fns.document_serialize_html,
     };
     for (Py_ssize_t i = 0; i < FN_COUNT; i++) {
         PyObject *item = PyList_Check(fast)
@@ -3149,6 +3164,217 @@ accel_parse_document(PyObject *module, PyObject *args)
     return wrapped;
 }
 
+/* ---- HTML parse/serialize fast lanes (#2604) -----------------------
+ *
+ * serialbench's HTML generation row times parse + generate on small
+ * documents: leptris.html.fromstring + leptris.html.generate crossed
+ * cffi six times per call (encode, int* status, parse, new_registry,
+ * _from_parts, getroot) plus the options-bearing tostring path
+ * (serialize_options, ffi.new ext struct, ext call, ffi.string,
+ * free_string). These entries run each side in one C dispatch; the
+ * Python wrappers keep the cffi code as the reference/fallback. */
+
+/* Build the Document wrapper around an engine document (the same
+ * slots accel_parse_document fills). `buffer` is borrowed. Returns a
+ * new reference or NULL (caller frees doc). */
+static PyObject *
+html_wrap_document(void *doc, PyObject *cls, PyObject *buffer)
+{
+    PyObject *registry = make_registry_capsule();
+    if (registry == NULL)
+        return NULL;
+    PyObject *wrapped = NULL;
+    if (document_type != NULL && cls == document_type
+        && object_new_fn != NULL && document_null != NULL) {
+        PyObject *doc_obj =
+            PyObject_CallFunctionObjArgs(object_new_fn, cls, NULL);
+        if (doc_obj != NULL) {
+            PyObject *address = PyLong_FromVoidPtr(doc);
+            int ok = address != NULL
+                && PyObject_SetAttr(doc_obj, slot_ptr_name, document_null) == 0
+                && PyObject_SetAttr(doc_obj, slot_registry_name, registry) == 0
+                && PyObject_SetAttr(doc_obj, slot_raw_name, address) == 0
+                && PyObject_SetAttr(doc_obj, slot_buffer_name, buffer) == 0
+                && PyObject_SetAttr(doc_obj, slot_freed_name, Py_False) == 0;
+            if (ok) {
+                wrapped = doc_obj;
+            } else {
+                PyObject_SetAttr(doc_obj, slot_freed_name, Py_True);
+                Py_DECREF(doc_obj);
+            }
+            Py_XDECREF(address);
+        }
+    } else if (document_factory != NULL) {
+        PyObject *address = PyLong_FromVoidPtr(doc);
+        if (address == NULL) {
+            Py_DECREF(registry);
+            return NULL;
+        }
+        wrapped = PyObject_CallFunctionObjArgs(
+            document_factory, cls, address, registry, buffer, NULL);
+        Py_DECREF(address);
+    } else {
+        PyErr_SetString(LeptrisErrorType, "accelerator is not bound");
+    }
+    Py_DECREF(registry);
+    return wrapped;
+}
+
+/* html_fromstring(data, mode, cls) -> Element | None.
+ * mode 0 = html4 (default, lxml parity), 1 = whatwg. None means the
+ * caller's cffi path should run (parse failure or unsupported
+ * input type — it raises the proper ParseError). */
+static PyObject *
+accel_html_fromstring(PyObject *module, PyObject *args)
+{
+    PyObject *input, *cls;
+    int mode;
+    if (!PyArg_ParseTuple(args, "OiO", &input, &mode, &cls))
+        return NULL;
+    if (!bound || Fns.parse_html4_string == NULL
+        || Fns.parse_html_string == NULL || Fns.document_root == NULL)
+        Py_RETURN_NONE;
+    const char *src = NULL;
+    Py_ssize_t length = 0;
+    PyObject *encoded = NULL;
+    if (PyUnicode_Check(input)) {
+        encoded = PyUnicode_AsUTF8String(input);
+        if (encoded == NULL)
+            return NULL;
+        char *raw = NULL;
+        if (PyBytes_AsStringAndSize(encoded, &raw, &length) < 0) {
+            Py_DECREF(encoded);
+            return NULL;
+        }
+        src = raw;
+    } else if (PyBytes_Check(input)) {
+        char *raw = NULL;
+        if (PyBytes_AsStringAndSize(input, &raw, &length) < 0)
+            return NULL;
+        src = raw;
+    } else {
+        Py_RETURN_NONE;
+    }
+    int status = 0;
+    void *doc = (mode == 1)
+        ? Fns.parse_html_string(src, (size_t)length, &status)
+        : Fns.parse_html4_string(src, (size_t)length, &status);
+    Py_XDECREF(encoded);
+    if (doc == NULL)
+        Py_RETURN_NONE;
+    Fns.document_root(doc); /* promote flat-path documents (#550) */
+    PyObject *doc_obj = html_wrap_document(doc, cls, Py_None);
+    if (doc_obj == NULL) {
+        Fns.document_free(doc);
+        return NULL;
+    }
+    void *root = Fns.document_root(doc);
+    if (root == NULL) {
+        Py_DECREF(doc_obj);
+        Py_RETURN_NONE;
+    }
+    PyObject *el = element_from_parts_reg(
+        root, Py_None, doc_obj, registry_of(doc_obj));
+    Py_DECREF(doc_obj);
+    return el;
+}
+
+/* Layout mirrors LeptrisSerializeOptions / LeptrisSerializeExtOptions
+ * in the engine headers (the extension binds symbols by address and
+ * never includes them). */
+struct AccelSerializeOptions {
+    int indent;
+    int xml_declaration;
+    const char *encoding;
+};
+
+struct AccelSerializeExtOptions {
+    int indent_text;
+    const char *indent_unit;
+    int expand_empty;
+    int html_method;
+    int indent_html;
+};
+
+/* Serialize an Element subtree or Document with the HTML output
+ * method (html_method = 1), returning bytes or None. `is_doc` picks
+ * the document entry (document_serialize_html for the plain shape,
+ * matching api.tostring's method="html" document branch, and the
+ * ext entry when indent/indent_html is requested). */
+static PyObject *
+serialize_html_raw(void *raw, int is_doc, int indent, int indent_html)
+{
+    if (!bound)
+        Py_RETURN_NONE;
+    struct AccelSerializeOptions opts;
+    const void *optp = NULL;
+    if (indent != 0) {
+        opts.indent = indent;
+        opts.xml_declaration = 0;
+        opts.encoding = NULL;
+        optp = &opts;
+    }
+    struct AccelSerializeExtOptions ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.html_method = 1;
+    ext.indent_html = indent_html ? 1 : 0;
+    char *out = NULL;
+    if (is_doc && indent == 0 && indent_html == 0) {
+        if (Fns.document_serialize_html == NULL)
+            Py_RETURN_NONE;
+        out = Fns.document_serialize_html(raw, (void *)optp);
+    } else if (is_doc) {
+        if (Fns.document_serialize_ext_sized == NULL)
+            Py_RETURN_NONE;
+        out = Fns.document_serialize_ext_sized(
+            raw, optp, &ext, sizeof(ext));
+    } else {
+        if (Fns.element_serialize_ext_sized == NULL)
+            Py_RETURN_NONE;
+        out = Fns.element_serialize_ext_sized(
+            raw, optp, &ext, sizeof(ext));
+    }
+    if (out == NULL)
+        Py_RETURN_NONE;
+    PyObject *bytes = PyBytes_FromStringAndSize(out, (Py_ssize_t)strlen(out));
+    Fns.free_string(out);
+    return bytes;
+}
+
+/* serialize_elem_html_obj(element, indent, indent_html) -> bytes | None */
+static PyObject *
+accel_serialize_elem_html_obj(PyObject *module, PyObject *args)
+{
+    PyObject *element;
+    int indent, indent_html;
+    if (!PyArg_ParseTuple(args, "Oii", &element, &indent, &indent_html))
+        return NULL;
+    if (!bound)
+        Py_RETURN_NONE;
+    if (!PyObject_TypeCheck(element, ElementType)) {
+        PyErr_SetString(PyExc_TypeError, "expected an Element");
+        return NULL;
+    }
+    AccelElement *el = (AccelElement *)element;
+    if (el->raw == NULL || el->raw == ACCEL_RAW_INVALID)
+        Py_RETURN_NONE;
+    return serialize_html_raw(el->raw, 0, indent, indent_html);
+}
+
+/* serialize_doc_html(address, indent, indent_html) -> bytes | None */
+static PyObject *
+accel_serialize_doc_html(PyObject *module, PyObject *args)
+{
+    unsigned long long address;
+    int indent, indent_html;
+    if (!PyArg_ParseTuple(args, "Kii", &address, &indent, &indent_html))
+        return NULL;
+    if (!bound)
+        Py_RETURN_NONE;
+    return serialize_html_raw((void *)(uintptr_t)address, 1, indent,
+                              indent_html);
+}
+
 /* iterparse_new(data, mode, flags) -> iterator address (int) | None.
  * The iterator borrows the caller's bytes buffer for its whole
  * lifetime (the Python wrapper keeps it alive on the generator) —
@@ -4663,6 +4889,12 @@ static PyMethodDef accel_methods[] = {
      "serialize_doc_opts(address, indent, declaration, encoding|None) -> bytes | None"},
     {"serialize_elem_opts", accel_serialize_elem_opts, METH_VARARGS,
      "serialize_elem_opts(address, indent, declaration, encoding|None) -> bytes | None"},
+    {"html_fromstring", accel_html_fromstring, METH_VARARGS,
+     "html_fromstring(data, mode, cls) -> Element | None"},
+    {"serialize_elem_html_obj", accel_serialize_elem_html_obj, METH_VARARGS,
+     "serialize_elem_html_obj(element, indent, indent_html) -> bytes | None"},
+    {"serialize_doc_html", accel_serialize_doc_html, METH_VARARGS,
+     "serialize_doc_html(address, indent, indent_html) -> bytes | None"},
     {"nodeset_vars", accel_nodeset_vars, METH_VARARGS,
      "nodeset_vars(document_address, context_address, expression, document, vars_flat) -> list | scalar | None"},
     {"sax_drain", accel_sax_drain, METH_VARARGS,

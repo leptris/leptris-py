@@ -108,6 +108,34 @@ def tostring(
                 data = _SERIALIZE_DOC(element_or_document._raw_addr)
                 if data is not None:
                     return data
+    if (
+        method == "html"
+        and encoding in (None, "unicode")
+        and (xml_declaration is None or xml_declaration is False)
+        and _accel is not None
+    ):
+        # #2604: one accelerator call for the HTML output method
+        # (serialbench html generation rows). None falls through to
+        # the cffi path below (closed documents raise there).
+        if type(element_or_document) is Element:
+            data = _accel.serialize_elem_html_obj(
+                element_or_document,
+                2 if pretty_print else 0,
+                1 if indent_html else 0,
+            )
+            if data is not None:
+                return data.decode("utf-8") if encoding == "unicode" else data
+        elif type(element_or_document) is Document:
+            if not element_or_document._freed:
+                data = _accel.serialize_doc_html(
+                    element_or_document._raw_addr,
+                    2 if pretty_print else 0,
+                    1 if indent_html else 0,
+                )
+                if data is not None:
+                    return (
+                        data.decode("utf-8") if encoding == "unicode" else data
+                    )
     ffi = _ffi.ffi
     if isinstance(element_or_document, Document):
         doc, elem = element_or_document, None
