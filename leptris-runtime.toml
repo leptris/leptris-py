@@ -14,8 +14,8 @@
 # benchmark alias).
 
 engine_repo = "leptris/leptris"   # the C engine repo (owner/name)
-engine_version = "1.10.32"        # the engine tag the build pins (v1.10.32)
-package_version = "1.10.32.0"     # the published binding version (pyproject.toml / __version__)
+engine_version = "1.10.33"        # the engine tag the build pins (v1.10.33)
+package_version = "1.10.33.0"     # the published binding version (pyproject.toml / __version__)
 runtime = "python"                # python | rust | ts
 
 [python]
