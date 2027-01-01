@@ -245,6 +245,25 @@ empty output instead of an error (`xsl:map`/`xsl:map-entry`, and
 `xsl:value-of/@separator` is ignored); tracked in the
 #685/#690 ledgers above.
 
+Transform-scoped extension functions (libleptris 1.10.37) register a
+Python callable on a compiled stylesheet; it is callable only from
+transforms of that handle — `select`/`match` expressions, predicates,
+attribute value templates (`{...}`), `xsl:value-of`/`xsl:if` tests, and
+top-level param expressions:
+
+```python
+transform = XSLT(stylesheet_xml)
+transform.register_function("urn:my", "double", 1, 1, lambda n: n * 2)
+transform(doc, params={"n": "my:double(21)"})
+transform.unregister_function("urn:my", "double")
+```
+
+Arguments arrive as Python values (`str`, `float`, `bool`, and a list
+of `Element`/`Node` wrappers for node-sets); return a `str`, `int`,
+`float`, `bool`, `None` (empty string), a list of nodes, or a single
+`Element`/`Node`/`Document`. A Python exception or unsupported return
+type fails the transform with `XSLTError` carrying the message.
+
 ## HTML parsing
 
 `leptris.html` (libleptris 1.9.75+) — tolerant HTML in the shape of

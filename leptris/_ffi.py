@@ -53,6 +53,28 @@ ffi.cdef(
     LeptrisDocument leptris_parse_string(const char* xml, size_t len, int* status);
     LeptrisDocument leptris_parse_string_inplace(char* xml, size_t len, int* status);
     LeptrisDocument leptris_parse_string_with_encoding(const char* xml, size_t len, int* status);
+    /* Transform-scoped XSLT extension functions (libleptris 1.10.37,
+     * #2686): registrations live on the compiled stylesheet handle. */
+    typedef struct leptris_xslt_fn_call* LeptrisXsltFnCall;
+    typedef enum {
+        LEPTRIS_XSLT_FN_ARG_STRING = 0,
+        LEPTRIS_XSLT_FN_ARG_NUMBER = 1,
+        LEPTRIS_XSLT_FN_ARG_BOOLEAN = 2,
+        LEPTRIS_XSLT_FN_ARG_NODESET = 3,
+        LEPTRIS_XSLT_FN_ARG_SEQUENCE = 4,
+        LEPTRIS_XSLT_FN_ARG_OTHER = 5
+    } LeptrisXsltFnArgKind;
+    typedef int (*LeptrisXsltFnCallback)(LeptrisXsltFnCall call, void* user_data);
+    typedef void (*LeptrisXsltFnFreeUserData)(void* user_data);
+    typedef void* (*LeptrisXsltFnInitState)(void* user_data);
+    typedef void (*LeptrisXsltFnFreeState)(void* state, void* user_data);
+    typedef struct LeptrisXsltFnHooks {
+        size_t struct_size;
+        LeptrisXsltFnFreeUserData free_user_data;
+        LeptrisXsltFnInitState init_state;
+        LeptrisXsltFnFreeState free_state;
+        unsigned int flags;
+    } LeptrisXsltFnHooks;
     typedef struct leptris_xslt* LeptrisXslt;
     LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml, size_t len);
     LeptrisXslt leptris_xslt_parse_file(const char* path);
@@ -95,6 +117,31 @@ ffi.cdef(
     char* leptris_xslt_apply_string_params(LeptrisXslt xslt, LeptrisDocument doc, const char* const* pairs, size_t count);
     char* leptris_xslt_apply_string(LeptrisXslt xslt, LeptrisDocument doc);
     void leptris_xslt_free(LeptrisXslt xslt);
+    LeptrisStatus leptris_xslt_register_function(LeptrisXslt xslt, const char* ns_uri, const char* local_name, int min_args, int max_args, LeptrisXsltFnCallback callback, void* user_data);
+    LeptrisStatus leptris_xslt_register_function_ex(LeptrisXslt xslt, const char* ns_uri, const char* local_name, int min_args, int max_args, LeptrisXsltFnCallback callback, void* user_data, const LeptrisXsltFnHooks* hooks);
+    LeptrisStatus leptris_xslt_unregister_function(LeptrisXslt xslt, const char* ns_uri, const char* local_name);
+    size_t leptris_xslt_fn_arg_count(LeptrisXsltFnCall call);
+    LeptrisXsltFnArgKind leptris_xslt_fn_arg_kind(LeptrisXsltFnCall call, size_t index);
+    const char* leptris_xslt_fn_arg_string(LeptrisXsltFnCall call, size_t index);
+    int leptris_xslt_fn_arg_number(LeptrisXsltFnCall call, size_t index, double* out);
+    int leptris_xslt_fn_arg_boolean(LeptrisXsltFnCall call, size_t index, int* out);
+    const char* leptris_xslt_fn_arg_type_name(LeptrisXsltFnCall call, size_t index);
+    size_t leptris_xslt_fn_arg_node_count(LeptrisXsltFnCall call, size_t index);
+    LeptrisNodeRef leptris_xslt_fn_arg_node(LeptrisXsltFnCall call, size_t index, size_t node_index);
+    size_t leptris_xslt_fn_arg_item_count(LeptrisXsltFnCall call, size_t index);
+    const char* leptris_xslt_fn_arg_item_string(LeptrisXsltFnCall call, size_t index, size_t item_index);
+    LeptrisNodeRef leptris_xslt_fn_context_node(LeptrisXsltFnCall call);
+    LeptrisNodeRef leptris_xslt_fn_current_node(LeptrisXsltFnCall call);
+    double leptris_xslt_fn_context_position(LeptrisXsltFnCall call);
+    double leptris_xslt_fn_context_size(LeptrisXsltFnCall call);
+    const char* leptris_xslt_fn_namespace_uri(LeptrisXsltFnCall call, const char* prefix);
+    void* leptris_xslt_fn_user_data(LeptrisXsltFnCall call);
+    void* leptris_xslt_fn_state(LeptrisXsltFnCall call);
+    void leptris_xslt_fn_fail(LeptrisXsltFnCall call, const char* code, const char* message);
+    void leptris_xslt_fn_return_string(LeptrisXsltFnCall call, const char* value);
+    void leptris_xslt_fn_return_number(LeptrisXsltFnCall call, double value);
+    void leptris_xslt_fn_return_boolean(LeptrisXsltFnCall call, int value);
+    void leptris_xslt_fn_return_nodes(LeptrisXsltFnCall call, const LeptrisNodeRef* nodes, size_t count);
     int leptris_exslt_enable(LeptrisDocument doc);
     typedef struct LeptrisXQueryInternal* LeptrisXQuery;
     LeptrisXQuery leptris_xquery_parse(const char* query, size_t len);
@@ -766,6 +813,10 @@ NODE_COMMENT = 2
 NODE_CDATA = 3
 NODE_PI = 4
 NODE_DOCTYPE = 5
+# Synthetic attribute node from an XPath node-set (leptris/types.h
+# LEPTRIS_NODE_TYPE_ATTRIBUTE); not produced by the parser.
+NODE_ATTRIBUTE = 6
+NODE_DOCUMENT = 9
 
 XPATH_NODESET = 0
 XPATH_BOOLEAN = 1
@@ -780,6 +831,15 @@ XPATH_NODE_ELEMENT = 0
 XPATH_NODE_ATTRIBUTE = 1
 XPATH_NODE_TEXT = 2
 XPATH_NODE_OTHER = 3
+
+# LeptrisXsltFnArgKind (libleptris 1.10.37, transform-scoped XSLT
+# extension function callbacks).
+XSLT_FN_ARG_STRING = 0
+XSLT_FN_ARG_NUMBER = 1
+XSLT_FN_ARG_BOOLEAN = 2
+XSLT_FN_ARG_NODESET = 3
+XSLT_FN_ARG_SEQUENCE = 4
+XSLT_FN_ARG_OTHER = 5
 
 C14N_1_0 = 0
 C14N_1_1 = 1
