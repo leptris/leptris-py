@@ -43,7 +43,32 @@ jobs:
     with:
       ref: ''
       publish: true
+      # PyPI rejects the OIDC job_workflow_ref claim minted inside a
+      # CALLED workflow (warehouse#11096): the shared train builds +
+      # gates + tags/releases, the caller-side pypi-publish job below
+      # uploads python-publish-set from THIS file (the workflow the
+      # Trusted Publisher registration names).
+      pypi_upload: false
     secrets: inherit
+
+  # PyPI Trusted Publishing upload (§5.1.1 fallback). Runs in this
+  # workflow file so the OIDC job_workflow_ref matches the registered
+  # Trusted Publisher (owner leptris, repo leptris-py, workflow
+  # release.yml, environment pypi).
+  pypi-publish:
+    needs: release
+    if: needs.release.outputs.publish_needed == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-publish-set
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: dist
+          skip-existing: true
 
   # Release SBOM (#2613): attach the CycloneDX 1.5 SBOM to the GitHub
   # release after the shared python-wheel-release train finishes
