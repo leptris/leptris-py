@@ -53,8 +53,9 @@ class TestRelaxNG:
         rng = (
             "<element name='r' "
             "xmlns='http://relaxng.org/ns/structure/1.0'>"
-            "<choice><element name='a'/><element name='b'/></choice>"
-            "<element name='c'/></element>"
+            "<choice><element name='a'><empty/></element>"
+            "<element name='b'><empty/></element></choice>"
+            "<element name='c'><empty/></element></element>"
         )
         v = RelaxNG(rng)
         with Document.parse("<r><c/><c/><z/></r>") as d:
@@ -237,7 +238,7 @@ class TestRelaxNGV195:
         rng = (
             "<element name='r' "
             "xmlns='http://relaxng.org/ns/structure/1.0'>"
-            "<element name='a'/></element>"
+            "<element name='a'><empty/></element></element>"
         )
         v = RelaxNG(rng)
         with Document.parse("<r>stray<a/></r>") as doc:
